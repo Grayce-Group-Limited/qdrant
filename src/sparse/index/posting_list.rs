@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the max_next_weight propagation always writes the
+// entry right before the start. See provenance/README.md.
+
 use std::cmp::max;
 
 use crate::common::types::PointOffsetType;
@@ -120,7 +123,14 @@ impl PostingList {
     }
 
     /// Propagates `max_next_weight` from the entry at `up_to_index` to previous entries.
-    /// If an entry has a weight larger than `max_next_weight`, the propagation stops.
+    ///
+    /// Stops at the first entry, after the one right before `up_to_index`, whose
+    /// `max_next_weight` already has the new value (same bits): every entry before it is then
+    /// unchanged too, because each one's value is the previous one's value maxed with that
+    /// entry's unchanged weight. The entry right before `up_to_index` is always written: it may
+    /// be a newly inserted element, whose own weight its predecessors do not reflect yet, and
+    /// whose `DEFAULT_MAX_NEXT_WEIGHT` equals the propagated value when every weight to its
+    /// right is negative infinity.
     fn propagate_max_next_weight_to_the_left(&mut self, up_to_index: usize) {
         // used element at `up_to_index` as the starting point
         let starting_element = &self.elements[up_to_index];
@@ -131,12 +141,12 @@ impl PostingList {
         .0;
 
         // propagate max_next_weight update to the previous entries
-        for element in self.elements[..up_to_index].iter_mut().rev() {
+        for (distance, element) in self.elements[..up_to_index].iter_mut().rev().enumerate() {
             // Every entry holds `max_next_weight[i] = max(max_next_weight[i + 1], weight[i + 1])`,
             // the same recurrence this loop walks. So once an entry already holds the value we
             // are about to write, every entry further left is already correct too and the
-            // propagation can stop -- which is what the doc comment above always promised.
-            if element.max_next_weight == max_next_weight {
+            // propagation can stop. The first entry is always written (see the doc comment).
+            if distance > 0 && element.max_next_weight.to_bits() == max_next_weight.to_bits() {
                 return;
             }
             // update max_next_weight for element
@@ -671,5 +681,86 @@ mod tests {
             }
             assert_eq!(overwritten, expected);
         }
+    }
+
+    /// After any sequence of inserts (in and out of id order), weight updates (up, down and
+    /// unchanged) and deletes, each element's `max_next_weight` is bit for bit the one a fresh
+    /// build of the same records computes: the maximum weight to its right.
+    #[test]
+    fn test_max_next_weight_after_random_operations() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..500 {
+            let mut list = PostingList::default();
+            let mut records = std::collections::BTreeMap::new();
+            for step in 0..200_u32 {
+                // Ascending appends first, then random ids: few distinct weights, so ties occur.
+                let id = if step < 40 { step * 2 } else { next(96) as u32 };
+                let weight = (next(12) + 1) as f32 / 4.0;
+                if step >= 40 && next(4) == 0 {
+                    list.delete(id);
+                    records.remove(&id);
+                } else {
+                    list.upsert(PostingElementEx::new(id, weight));
+                    records.insert(id, weight);
+                }
+                let mut builder = PostingBuilder::new();
+                for (&id, &weight) in &records {
+                    builder.add(id, weight);
+                }
+                let expected = builder.build();
+                let bits = |list: &PostingList| {
+                    list.elements
+                        .iter()
+                        .map(|e| (e.record_id, e.weight.to_bits(), e.max_next_weight.to_bits()))
+                        .collect_vec()
+                };
+                assert_eq!(bits(&list), bits(&expected));
+            }
+        }
+    }
+
+    /// The propagation stops at the first unchanged entry. Each case plants a marker in the
+    /// first element's `max_next_weight`: a propagation that walked the whole list (the old,
+    /// quadratic one) would overwrite it.
+    #[test]
+    fn test_propagation_stops_at_unchanged_entry() {
+        let marker = 99.0_f32;
+        let planted = |records: Vec<(PointOffsetType, DimWeight)>| {
+            let mut list = PostingList::from(records);
+            list.elements[0].max_next_weight = marker;
+            list
+        };
+        let first_max_next_weight = |list: &PostingList| list.elements[0].max_next_weight;
+
+        // Append: the new last element raises only its predecessor.
+        let mut list = planted(vec![(0, 1.0), (1, 5.0), (2, 2.0)]);
+        list.upsert(PostingElementEx::new(3, 1.0));
+        assert_eq!(first_max_next_weight(&list), marker);
+
+        // Update: lowering the last weight changes only its predecessor.
+        let mut list = planted(vec![(0, 1.0), (1, 5.0), (2, 2.0), (3, 1.0)]);
+        list.upsert(PostingElementEx::new(3, 0.5));
+        assert_eq!(first_max_next_weight(&list), marker);
+
+        // Delete: removing the last element changes only the new last one's predecessor.
+        let mut list = planted(vec![(0, 1.0), (1, 5.0), (2, 2.0), (3, 1.0), (4, 1.0)]);
+        list.delete(4);
+        assert_eq!(first_max_next_weight(&list), marker);
+    }
+
+    /// An element inserted in the middle starts with `DEFAULT_MAX_NEXT_WEIGHT`, which equals
+    /// the propagated value when every weight to its right is negative infinity. It must still
+    /// be written past, so its own weight reaches its predecessors.
+    #[test]
+    fn test_insert_before_negative_infinity_tail() {
+        let mut list = PostingList::from(vec![(0, 1.0), (2, f32::NEG_INFINITY)]);
+        list.upsert(PostingElementEx::new(1, 5.0));
+        assert_eq!(list.elements[0].max_next_weight, 5.0);
     }
 }

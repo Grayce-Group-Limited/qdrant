@@ -120,3 +120,18 @@ sequential twin. Changed files: `src/segment/vector_storage/dense/immutable_dens
 `src/segment/vector_storage/read_only/lifecycle.rs`. Stored formats and search results are unchanged. The consuming
 project's test `release::corpus::tests::page_advice` checks the mapping flags of a sealed shard (consuming issue
 KG-1348).
+
+### 6. Sparse posting-list propagation always writes the entry before the start (carried from `4d5c63d1`, `af6638b4`)
+
+0.9.0 has upstream's own early stop in `PostingList::propagate_max_next_weight_to_the_left` (it returns at the first
+entry whose `max_next_weight` equals the propagated value), so the quadratic insert of consuming issue KG-1397 is gone
+upstream. The fork's three tests were run against the published 0.9.0 file (a scratch crate that compiles
+`posting_list.rs` and `posting_list_common.rs` on their own, because the SDK's `cfg(test)` baseline does not compile):
+`test_max_next_weight_after_random_operations` and `test_propagation_stops_at_unchanged_entry` pass, and
+`test_insert_before_negative_infinity_tail` fails (`-inf` instead of `5.0`): an element inserted in the middle starts
+with `DEFAULT_MAX_NEXT_WEIGHT`, which equals the propagated value when every weight to its right is negative infinity,
+so upstream stops before writing past it and its weight never reaches its predecessors. So the fork's rule is carried
+onto upstream's loop: the entry right before the start is always written, and the stop compares bits. The three tests
+are appended to the file's test module; with the change all 10 tests of the file pass in the scratch crate. Weights
+the consuming project writes are BM25 weights (positive), so the case does not occur in its data; the patch keeps the
+lists bit-identical to a fresh build in every case. Changed file: `src/sparse/index/posting_list.rs`.
