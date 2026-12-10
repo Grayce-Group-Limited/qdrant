@@ -98,3 +98,10 @@ update-only shards) only under `cfg(feature = "serverless")`, but the published 
 no consumer can reach the read-only follower. `Cargo.toml` gets `[features] serverless = []` with a notice; nothing
 else changes. The consuming project enables the feature. The other undeclared features the sources test for (`api`,
 `gpu`, `staging`, `testing`, `basic-tokenizer`) stay undeclared.
+
+### 4. Read-only `open_mmap` takes the caller's config (carried from `a3a49b1d`)
+
+`ReadOnlyEdgeShard::open_mmap(path, config: Option<EdgeConfig>)` passes the config to `open`, so the caller's
+`max_search_threads` sizes the follower's search pool instead of the CPU-derived default of four threads per CPU.
+Changed files: `src/edge/read_only/lifecycle.rs`, `src/edge/read_only/tests.rs` (the two pool-size assertions of the
+0.8.0 patch, and the new argument at the other test call).
