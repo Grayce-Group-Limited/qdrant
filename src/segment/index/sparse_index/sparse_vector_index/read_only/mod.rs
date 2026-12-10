@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a read-only segment keeps the whole-corpus IDF
+// statistics' point set between probes. See provenance/README.md.
+
 mod read;
 
 use std::path::Path;
@@ -23,7 +26,9 @@ use crate::segment::index::field_index::ReadOnlyFieldIndex;
 use crate::segment::index::sparse_index::indices_tracker::IndicesTracker;
 use crate::segment::index::sparse_index::sparse_index_config::SparseIndexConfig;
 use crate::segment::index::sparse_index::sparse_search_telemetry::SparseSearchesTelemetry;
-use crate::segment::index::sparse_index::sparse_vector_index::read_view::SparseVectorIndexReadView;
+use crate::segment::index::sparse_index::sparse_vector_index::read_view::{
+    SparseVectorIndexReadView, WholeCorpusPoints,
+};
 use crate::segment::index::struct_payload_index::StructPayloadIndexReadView;
 use crate::segment::index::struct_payload_index::read_only::ReadOnlyStructPayloadIndex;
 use crate::segment::payload_storage::read_only::ReadOnlyPayloadStorage;
@@ -46,6 +51,7 @@ pub struct ReadOnlySparseVectorIndex<S: UniversalReadExt, TInvertedIndex: Invert
     searches_telemetry: SparseSearchesTelemetry,
     indices_tracker: IndicesTracker,
     search_scratch_pool: SearchScratchPool,
+    whole_corpus_points: WholeCorpusPoints,
 }
 
 /// Read-only view over a [`ReadOnlySparseVectorIndex`]: all backends are read-only.
@@ -114,11 +120,17 @@ impl<S: UniversalReadExt, TInvertedIndex: InvertedIndex>
             searches_telemetry: SparseSearchesTelemetry::new(),
             indices_tracker,
             search_scratch_pool: SearchScratchPool::new(),
+            whole_corpus_points: WholeCorpusPoints::default(),
         })
     }
 
     pub fn inverted_index(&self) -> &TInvertedIndex {
         &self.inverted_index
+    }
+
+    /// Forgets the whole-corpus IDF points, for a segment whose points are about to change.
+    pub fn clear_whole_corpus_points(&mut self) {
+        self.whole_corpus_points.clear();
     }
 
     /// Borrow all backing storages and hand a read view to `f`, mirroring
@@ -140,6 +152,7 @@ impl<S: UniversalReadExt, TInvertedIndex: InvertedIndex>
                 searches_telemetry: &self.searches_telemetry,
                 indices_tracker: &self.indices_tracker,
                 search_scratch_pool: &self.search_scratch_pool,
+                whole_corpus_points: Some(&self.whole_corpus_points),
             };
             f(read_view)
         })
@@ -176,6 +189,7 @@ impl<S: UniversalReadExt> ReadOnlySparseVectorIndex<S, InvertedIndexRam> {
             searches_telemetry: SparseSearchesTelemetry::new(),
             indices_tracker,
             search_scratch_pool: SearchScratchPool::new(),
+            whole_corpus_points: WholeCorpusPoints::default(),
         })
     }
 

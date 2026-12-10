@@ -1,5 +1,10 @@
+// Modified from published qdrant-edge 0.9.0: a read-only segment keeps the whole-corpus IDF
+// statistics' point set between probes. See provenance/README.md.
+
 mod idf;
 mod search;
+
+pub(crate) use idf::WholeCorpusPoints;
 
 use crate::sparse::SearchScratchPool;
 use crate::sparse::index::inverted_index::InvertedIndex;
@@ -34,6 +39,9 @@ where
     pub(crate) searches_telemetry: &'a SparseSearchesTelemetry,
     pub(crate) indices_tracker: &'a IndicesTracker,
     pub(crate) search_scratch_pool: &'a SearchScratchPool,
+    /// The whole-corpus IDF points of a read-only segment; `None` for a segment that can change
+    /// under its readers without a live reload, which then collects them on every probe.
+    pub(crate) whole_corpus_points: Option<&'a WholeCorpusPoints>,
 }
 
 /// Read-only view over a [`SparseVectorIndex`] backed by the in-memory

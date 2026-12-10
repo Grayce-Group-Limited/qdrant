@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a read-only segment keeps the whole-corpus IDF
+// statistics' point set between probes. See provenance/README.md.
+
 use std::sync::atomic::AtomicBool;
 
 use crate::common::sorted_slice::SortedSlice;
@@ -128,6 +131,16 @@ impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S>
             id_tracker.borrow_mut().publish_staged();
             fs.rotate_cache_file_info();
             return Ok(());
+        }
+
+        // The points are about to change, and a failed replay below leaves them part-changed:
+        // forget every sparse index's whole-corpus IDF points first, so no probe reads points
+        // collected before the change.
+        for vector_data in vector_data.values() {
+            vector_data
+                .vector_index
+                .borrow_mut()
+                .clear_whole_corpus_points();
         }
 
         // Replay the full accumulated delta to every component. Bail on the first

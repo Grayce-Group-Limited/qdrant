@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a read-only segment keeps the whole-corpus IDF
+// statistics' point set between probes. See provenance/README.md.
+
 //! IDF statistics for sparse vector scoring with the `idf` modifier.
 //!
 //! Statistics — the document count `N` and per-term document frequencies
@@ -5,6 +8,7 @@
 //! over an *IDF corpus*: the points matching a caller-supplied filter.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use crate::common::bitvec::{BitSliceExt as _, BitVec};
@@ -30,9 +34,51 @@ use crate::segment::vector_storage::VectorStorageRead;
 /// - A large corpus is kept as a dense membership mask (an id list for it
 ///   would cost more than the mask), and df is counted by walking the
 ///   posting lists against the mask.
-enum CorpusPoints {
+pub(crate) enum CorpusPoints {
     SortedIds(Vec<PointOffsetType>),
     Mask(BitVec),
+}
+
+/// The document count `N` and the corpus points of the whole-corpus filter (the empty
+/// [`Filter`]) in one read-only segment, collected by the first probe that asks for them.
+///
+/// Without it, every probe with corpus-scoped IDF over the whole corpus checks every point of
+/// the segment against the empty filter (consuming project issue KG-2516). The value depends
+/// only on the segment's visible points and deleted vectors, which change only in a live
+/// reload; `ReadOnlySegment::live_reload` clears it before it applies a change. So a cached
+/// value equals what a probe would collect.
+#[derive(Default)]
+pub(crate) struct WholeCorpusPoints(OnceLock<(usize, CorpusPoints)>);
+
+impl WholeCorpusPoints {
+    /// Forgets the collected points, for a segment whose points are about to change.
+    pub(crate) fn clear(&mut self) {
+        self.0.take();
+    }
+
+    /// The collected points, collecting them with `collect` on the first call. Concurrent first
+    /// calls may each collect; they collect the same value and one is kept.
+    fn get_or_collect(
+        &self,
+        collect: impl FnOnce() -> OperationResult<(usize, CorpusPoints)>,
+    ) -> OperationResult<&(usize, CorpusPoints)> {
+        if let Some(collected) = self.0.get() {
+            return Ok(collected);
+        }
+        let collected = collect()?;
+        Ok(self.0.get_or_init(|| collected))
+    }
+}
+
+/// Whether `filter` is the whole-corpus filter: no condition at all.
+fn is_whole_corpus(filter: &Filter) -> bool {
+    let Filter {
+        should,
+        min_should,
+        must,
+        must_not,
+    } = filter;
+    should.is_none() && min_should.is_none() && must.is_none() && must_not.is_none()
 }
 
 impl<I, V, P, TInvertedIndex> SparseVectorIndexReadView<'_, I, V, P, TInvertedIndex>
@@ -84,7 +130,19 @@ where
         corpus: &Filter,
         is_stopped: &AtomicBool,
     ) -> OperationResult<usize> {
-        let (document_count, corpus_points) = self.collect_corpus_points(corpus, is_stopped)?;
+        let collected;
+        let (document_count, corpus_points) =
+            match self.whole_corpus_points.filter(|_| is_whole_corpus(corpus)) {
+                Some(whole) => {
+                    let (document_count, corpus_points) =
+                        whole.get_or_collect(|| self.collect_corpus_points(corpus, is_stopped))?;
+                    (*document_count, corpus_points)
+                }
+                None => {
+                    collected = self.collect_corpus_points(corpus, is_stopped)?;
+                    (collected.0, &collected.1)
+                }
+            };
 
         let arena = blink_alloc::Blink::new();
         let ids = idf.iter_mut().filter_map(|(dim_id, count)| {
@@ -109,7 +167,7 @@ where
                         let Some(last_id) = posting_list_iter.last_id() else {
                             return Ok(());
                         };
-                        for &point_offset in &corpus_ids {
+                        for &point_offset in corpus_ids {
                             if point_offset > last_id {
                                 break;
                             }

@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a writable segment keeps no whole-corpus IDF
+// points. See provenance/README.md.
+
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -323,6 +326,7 @@ impl<TInvertedIndex: InvertedIndex> SparseVectorIndex<TInvertedIndex> {
                 searches_telemetry: &self.searches_telemetry,
                 indices_tracker: &self.indices_tracker,
                 search_scratch_pool: &self.search_scratch_pool,
+                whole_corpus_points: None,
             };
             f(read_view)
         })

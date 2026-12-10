@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a read-only segment keeps the whole-corpus IDF
+// statistics' point set between probes. See provenance/README.md.
+
 mod live_reload;
 
 use std::collections::HashMap;
@@ -86,6 +89,21 @@ pub struct ReadOnlyVectorIndexOpenArgs<
 }
 
 impl<S: UniversalReadExt + 'static> VectorIndexReadEnum<S> {
+    /// Forgets a sparse index's whole-corpus IDF points, for a segment whose points are about to
+    /// change. Dense indexes keep none.
+    pub fn clear_whole_corpus_points(&mut self) {
+        match self {
+            Self::Plain(_) | Self::Hnsw(_) => {}
+            Self::SparseMutableRam(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedImmutableRamF32(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedImmutableRamF16(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedImmutableRamU8(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedStoredF32(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedStoredF16(index) => index.clear_whole_corpus_points(),
+            Self::SparseCompressedStoredU8(index) => index.clear_whole_corpus_points(),
+        }
+    }
+
     /// Schedule background prefetch of every file [`Self::open`] will read,
     /// dispatching on `vector_config` the same way. The plain index opens no
     /// files.

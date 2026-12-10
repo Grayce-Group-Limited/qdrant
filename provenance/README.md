@@ -135,3 +135,23 @@ onto upstream's loop: the entry right before the start is always written, and th
 are appended to the file's test module; with the change all 10 tests of the file pass in the scratch crate. Weights
 the consuming project writes are BM25 weights (positive), so the case does not occur in its data; the patch keeps the
 lists bit-identical to a fresh build in every case. Changed file: `src/sparse/index/posting_list.rs`.
+
+### 7. Whole-corpus IDF points kept per read-only segment (new for 0.9.0; consuming issue KG-2516 (a))
+
+A sparse search with corpus-scoped IDF (`IdfParams::Corpus`) resolves its corpus filter in every segment on every
+probe (`collect_corpus_points`, `src/segment/index/sparse_index/sparse_vector_index/read_view/idf.rs`): for the
+whole-corpus filter (the empty `Filter`) that checks every point of the segment, once per probe. The consuming project
+sends that filter on every lexical probe, so each probe costs O(points of the shard) before it reads one posting list.
+
+A read-only segment now keeps the document count `N` and the corpus points of the whole-corpus filter
+(`WholeCorpusPoints`, a `OnceLock` in `ReadOnlySparseVectorIndex`), collected by the first probe that asks for them.
+The value depends only on the segment's visible points and deleted vectors, and a read-only segment changes those
+only in `ReadOnlySegment::live_reload`, which forgets every sparse index's kept points before it replays a change
+(also when the replay then fails part-way). Writable segments (`SparseVectorIndex`) keep nothing: they can change under
+their readers. Any other filter is resolved on every probe, as before. The statistics are the ones a fresh collection
+computes, so search results are unchanged; a test compares them (section "Tests of the local patches"). Changed
+files: `src/segment/index/sparse_index/sparse_vector_index/read_view/idf.rs`,
+`src/segment/index/sparse_index/sparse_vector_index/read_view/mod.rs`,
+`src/segment/index/sparse_index/sparse_vector_index/read_only/mod.rs`,
+`src/segment/index/sparse_index/sparse_vector_index.rs`, `src/segment/index/read_only/mod.rs`,
+`src/segment/segment/read_only/live_reload.rs`.
