@@ -12,7 +12,7 @@ pub struct FeatureFlags {
     /// Magic feature flag that enables all features.
     ///
     /// Note that this will only be applied to all flags when passed into [`init_feature_flags`].
-    all: bool,
+    pub all: bool,
 
     /// Use incremental HNSW building.
     ///
@@ -34,6 +34,11 @@ pub struct FeatureFlags {
     /// When enabled, payload storage backend is decided based on `storage.performance.io_uring` option and payload storage type.
     pub async_payload_storage: bool,
 
+    /// Allow the batched io_uring-based HNSW graph search.
+    /// When disabled, the HNSW graph is *never* opened on io_uring.
+    /// When enabled, the graph backend is decided based on `storage.performance.io_uring` option and links placement.
+    pub async_hnsw_graph: bool,
+
     /// Write a segment manifest (`segments_manifest.json`, next to the `segments/` directory)
     /// listing the shard's segments and their
     /// state, so out-of-process readers can discover segments without scanning the filesystem.
@@ -47,11 +52,52 @@ pub struct FeatureFlags {
     /// bitslices. Only gates writing: both formats are always readable.
     pub compact_bitmask: bool,
 
-    /// Serverless-compatible deployment mode. Automatically enables [`Self::write_segment_manifest`],
-    /// [`Self::append_only_mutations`] and [`Self::compact_bitmask`].
+    /// Create Blobstore-backed storages (payload storage, appendable field indexes, sparse
+    /// vectors) in the append-only Logstore mode. Gates creation only: an existing storage
+    /// keeps its persisted mode, and both modes are always readable.
+    ///
+    /// Implies [`Self::append_only_mutations`], enforced by [`init_feature_flags`].
+    pub append_only_storages: bool,
+
+    /// In non-appendable segments built by the optimizer, store the tracker of an append-only
+    /// payload storage in the compacted format: read into RAM whole on open instead of one lookup
+    /// per value. Only has an effect together with [`Self::append_only_storages`]. Gates creation
+    /// only: both formats are always readable.
+    pub compact_logstore_tracker: bool,
+
+    /// Transfer points as storage-native bytes (raw points), for every collection rather than
+    /// only those whose vector storage would lose precision in a decode-encode round-trip
+    /// (TurboQuant).
+    ///
+    /// Read on the sending side only, where the transfer batch is prepared: nodes accept
+    /// raw points regardless.
+    pub transfer_raw_points: bool,
+
+    /// Send the payload of a raw point as the byte blob it is stored as, so the sending
+    /// node does not parse it and neither node builds a protobuf value tree for it. The
+    /// receiving node still parses the blob, once, when the operation is applied. Only has
+    /// an effect on points transferred raw, see [`Self::transfer_raw_points`].
+    ///
+    /// Read on the sending side only: nodes accept raw payloads regardless.
+    pub transfer_raw_payloads: bool,
+
+    /// Persist proxy segment changes on disk. Prevents pinning the WAL while proxy segments are
+    /// open. Replays the persisted changes on startup to guarantee data consistency. Required for
+    /// serverless deployments where storage and compute is separated.
+    pub persist_proxy_segments: bool,
+
+    /// When `hnsw_config.inline_storage` enabled, use the `GraphInline` vector storage
+    /// (aka inline-storage without standalone vector storage) for new segments.
+    ///
+    /// Existing `GraphInline` segments are always readable, regardless of this flag.
+    pub combined_vector_storage: bool,
+
+    /// Serverless-compatible deployment mode. Implies [`Self::write_segment_manifest`],
+    /// [`Self::append_only_mutations`], [`Self::compact_bitmask`], [`Self::append_only_storages`],
+    /// [`Self::compact_logstore_tracker`] and [`Self::persist_proxy_segments`].
     ///
     /// Note that this will only be applied when passed into [`init_feature_flags`].
-    serverless_compatible: bool,
+    pub serverless_compatible: bool,
 }
 
 impl Default for FeatureFlags {
@@ -62,9 +108,16 @@ impl Default for FeatureFlags {
             appendable_quantization: true,
             single_file_mmap_vector_storage: true,
             async_payload_storage: true,
+            async_hnsw_graph: false,
             write_segment_manifest: false,
             append_only_mutations: false,
             compact_bitmask: false,
+            append_only_storages: false,
+            compact_logstore_tracker: false,
+            transfer_raw_points: true,
+            transfer_raw_payloads: true,
+            persist_proxy_segments: false,
+            combined_vector_storage: true,
             serverless_compatible: false,
         }
     }
@@ -89,11 +142,18 @@ impl FeatureFlags {
             appendable_quantization: true,
             single_file_mmap_vector_storage: true,
             async_payload_storage: true,
+            async_hnsw_graph: true,
             write_segment_manifest: true,
-            // Deliberately not enabled by `all`: this is a test-only escape hatch that changes
-            // mutation semantics, and `all` is enabled in dev and e2e configs.
+            // Deliberately not enabled by `all`: these change mutation semantics and the
+            // persisted storage format, and `all` is enabled in dev and e2e configs.
             append_only_mutations: false,
+            append_only_storages: false,
+            compact_logstore_tracker: false,
             compact_bitmask: true,
+            transfer_raw_points: true,
+            transfer_raw_payloads: true,
+            persist_proxy_segments: true,
+            combined_vector_storage: true,
             serverless_compatible: false,
         }
     }
@@ -110,6 +170,14 @@ impl FeatureFlags {
             self.write_segment_manifest = true;
             self.append_only_mutations = true;
             self.compact_bitmask = true;
+            self.append_only_storages = true;
+            self.compact_logstore_tracker = true;
+            self.persist_proxy_segments = true;
+        }
+
+        // Append-only storages cannot rewrite slots.
+        if self.append_only_storages {
+            self.append_only_mutations = true;
         }
 
         self
@@ -163,6 +231,9 @@ mod tests {
         assert!(flags.write_segment_manifest);
         assert!(flags.append_only_mutations);
         assert!(flags.compact_bitmask);
+        assert!(flags.append_only_storages);
+        assert!(flags.compact_logstore_tracker);
+        assert!(flags.persist_proxy_segments);
     }
 
     #[test]
@@ -177,5 +248,19 @@ mod tests {
         assert!(flags.write_segment_manifest);
         assert!(flags.append_only_mutations);
         assert!(flags.compact_bitmask);
+        assert!(flags.append_only_storages);
+        assert!(flags.compact_logstore_tracker);
+        assert!(flags.persist_proxy_segments);
+    }
+
+    #[test]
+    fn test_append_only_storages_forces_append_only_mutations() {
+        let flags = FeatureFlags {
+            append_only_storages: true,
+            ..Default::default()
+        }
+        .normalize();
+
+        assert!(flags.append_only_mutations);
     }
 }

@@ -8,16 +8,14 @@ mod tests;
 
 use std::path::PathBuf;
 
-use crate::common::counter::counter_cell::CounterCell;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::counter::referenced_counter::HwMetricRefCounter;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::universal_io::{
-    MmapFile, Populate, UniversalAppend, UniversalReadFileOps, UniversalWrite,
-    UniversalWriteFileOps, UserData,
+    MmapFile, Populate, UniversalAppend, UniversalReadFs, UniversalWrite, UniversalWriteFs,
+    UserData,
 };
 use gridstore::Gridstore;
-use logstore::Logstore;
+pub use logstore::Logstore;
 pub use reader::BlobstoreReader;
 use reader::CONFIG_FILENAME;
 pub use view::BlobstoreView;
@@ -32,6 +30,29 @@ use crate::blobstore::tracker::ValuePointer;
 
 pub type Flusher = Box<dyn FnOnce() -> std::result::Result<(), BlobstoreError> + Send>;
 
+/// Number of point offsets read at once when iterating over all values.
+const ITER_BATCH_SIZE: PointOffset = 256;
+
+/// Pass the values of one iteration batch to `callback` in ascending order of point offsets.
+///
+/// `read` fills the batch; async backends complete its reads in any order. Returns whether
+/// iteration should continue.
+fn iter_batch_in_order<V, E>(
+    batch: &mut Vec<(PointOffset, V)>,
+    read: impl FnOnce(&mut Vec<(PointOffset, V)>) -> std::result::Result<(), E>,
+    mut callback: impl FnMut(PointOffset, V) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, E> {
+    batch.clear();
+    read(batch)?;
+    batch.sort_unstable_by_key(|&(point_offset, _)| point_offset);
+    for (point_offset, value) in batch.drain(..) {
+        if !callback(point_offset, value)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Read-write storage for values of type `V`.
 ///
 /// Operates in one of two modes, specified on creation and automatically selected when opening:
@@ -44,7 +65,18 @@ pub type Flusher = Box<dyn FnOnce() -> std::result::Result<(), BlobstoreError> +
 ///
 /// Assumes sequential IDs to the values (0, 1, 2, 3, ...)
 #[derive(Debug)]
-pub enum Blobstore<V, S = MmapFile>
+pub struct Blobstore<V, S = MmapFile>
+where
+    S: UniversalWrite + UniversalAppend + 'static,
+{
+    /// The inner storages hold no filesystem of their own: opens, creates and
+    /// removes go through this one, passed down per call.
+    fs: S::Fs,
+    inner: BlobstoreInner<V, S>,
+}
+
+#[derive(Debug)]
+enum BlobstoreInner<V, S>
 where
     S: UniversalWrite + UniversalAppend + 'static,
 {
@@ -59,16 +91,16 @@ where
 {
     /// List all files belonging to this storage.
     pub fn files(&self) -> Vec<PathBuf> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.files(),
-            Blobstore::Logstore(storage) => storage.files(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.files(),
+            BlobstoreInner::Logstore(storage) => storage.files(),
         }
     }
 
     pub fn immutable_files(&self) -> Vec<PathBuf> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.immutable_files(),
-            Blobstore::Logstore(storage) => storage.immutable_files(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.immutable_files(),
+            BlobstoreInner::Logstore(storage) => storage.immutable_files(),
         }
     }
 
@@ -99,32 +131,30 @@ where
         config
             .validate()
             .map_err(BlobstoreError::validation_error)?;
-        match config {
+        let inner = match config {
             StorageConfig::Mutable(config) => {
-                let storage = Gridstore::new(fs, base_path, config)?;
-                Ok(Self::Gridstore(storage))
+                BlobstoreInner::Gridstore(Gridstore::new(&fs, base_path, config)?)
             }
             StorageConfig::AppendOnly(config) => {
-                let storage = Logstore::new(fs, base_path, config)?;
-                Ok(Self::Logstore(storage))
+                BlobstoreInner::Logstore(Logstore::new(&fs, base_path, config)?)
             }
-        }
+        };
+        Ok(Self { fs, inner })
     }
 
     /// Open an existing storage at the given path.
     ///
     /// The operating mode is automatically selected based on the persisted config.
     pub fn open(fs: S::Fs, base_path: PathBuf, populate: Populate) -> Result<Self> {
-        match reader::read_config(&fs, &base_path)? {
+        let inner = match reader::read_config(&fs, &base_path)? {
             StorageConfig::Mutable(config) => {
-                let storage = Gridstore::open(fs, base_path, config, populate)?;
-                Ok(Self::Gridstore(storage))
+                BlobstoreInner::Gridstore(Gridstore::open(&fs, base_path, config, populate)?)
             }
             StorageConfig::AppendOnly(config) => {
-                let storage = Logstore::open(fs, base_path, config, populate)?;
-                Ok(Self::Logstore(storage))
+                BlobstoreInner::Logstore(Logstore::open(&fs, base_path, config, populate)?)
             }
-        }
+        };
+        Ok(Self { fs, inner })
     }
 
     /// Put a value in the storage.
@@ -137,11 +167,15 @@ where
         &mut self,
         point_offset: PointOffset,
         value: &V,
-        hw_counter: HwMetricRefCounter,
+        hw_metric: HwMetric,
     ) -> Result<bool> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.put_value(point_offset, value, hw_counter),
-            Blobstore::Logstore(storage) => storage.put_value(point_offset, value, hw_counter),
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => {
+                storage.put_value(&self.fs, point_offset, value, hw_metric)
+            }
+            BlobstoreInner::Logstore(storage) => {
+                storage.put_value(&self.fs, point_offset, value, hw_metric)
+            }
         }
     }
 
@@ -159,14 +193,14 @@ where
         &mut self,
         point_offset: PointOffset,
         value_bytes: Vec<u8>,
-        hw_counter: HwMetricRefCounter,
+        hw_metric: HwMetric,
     ) -> Result<bool> {
-        match self {
-            Blobstore::Gridstore(storage) => {
-                storage.put_value_bytes(point_offset, value_bytes, hw_counter)
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => {
+                storage.put_value_bytes(&self.fs, point_offset, value_bytes, hw_metric)
             }
-            Blobstore::Logstore(storage) => {
-                storage.put_value_bytes(point_offset, value_bytes, hw_counter)
+            BlobstoreInner::Logstore(storage) => {
+                storage.put_value_bytes(&self.fs, point_offset, value_bytes, hw_metric)
             }
         }
     }
@@ -178,9 +212,9 @@ where
     ///
     /// Not supported in append-only mode, returns an error.
     pub fn delete_value(&mut self, point_offset: PointOffset) -> Result<Option<V>> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.delete_value(point_offset),
-            Blobstore::Logstore(storage) => storage.delete_value(point_offset),
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.delete_value(point_offset),
+            BlobstoreInner::Logstore(storage) => storage.delete_value(point_offset),
         }
     }
 
@@ -188,9 +222,37 @@ where
     ///
     /// Completely wipes the storage, and recreates it in the same mode.
     pub fn clear(&mut self) -> Result<()> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.clear(),
-            Blobstore::Logstore(storage) => storage.clear(),
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.clear(&self.fs),
+            BlobstoreInner::Logstore(storage) => storage.clear(&self.fs),
+        }
+    }
+
+    /// Switch to a layout for a storage that is complete and only read from now on, such as one
+    /// of a segment the optimizer built. The next flush persists the new layout; until then the
+    /// storage on disk cannot be opened, so this suits a storage being built.
+    ///
+    /// In the append-only mode the value mappings are stored compacted: opening reads them into
+    /// RAM whole, so a lookup no longer costs a read. The storage stays writable, but every flush
+    /// then rewrites the whole mapping file. The mutable mode is left as is.
+    pub fn make_immutable(&self) -> Result<()> {
+        match &self.inner {
+            BlobstoreInner::Gridstore(_) => Ok(()),
+            BlobstoreInner::Logstore(storage) => storage.make_immutable(&self.fs),
+        }
+    }
+
+    /// Don't journal the value mappings on flush.
+    ///
+    /// In the mutable mode a flush first journals its mapping writes, so a mapping write a crash
+    /// tears is repaired when opening. Only disable this for a new storage that is thrown away on
+    /// a crash, and is durably flushed before it is used. Such as one of a segment being built.
+    ///
+    /// The append-only mode has no journal, appends cannot tear existing mappings.
+    pub fn disable_journal(&mut self) {
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.disable_journal(),
+            BlobstoreInner::Logstore(_) => {}
         }
     }
 
@@ -199,28 +261,34 @@ where
     /// Takes ownership because this function leaves Blobstore in an inconsistent state which does
     /// not allow further usage. Use [`clear`](Self::clear) instead to clear and reuse the storage.
     pub fn wipe(self) -> Result<()> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.wipe(),
-            Blobstore::Logstore(storage) => storage.wipe(),
+        let Self { fs, inner } = self;
+        match inner {
+            BlobstoreInner::Gridstore(storage) => storage.wipe(&fs),
+            BlobstoreInner::Logstore(storage) => storage.wipe(&fs),
+        }
+    }
+
+    /// Heap RAM held beyond the page cache of [`Self::files`]: the value mappings, when they are
+    /// held compacted, see [`Self::make_immutable`].
+    pub fn ram_usage_bytes(&self) -> usize {
+        match &self.inner {
+            BlobstoreInner::Gridstore(_) => 0,
+            BlobstoreInner::Logstore(storage) => storage.ram_usage_bytes(),
         }
     }
 
     /// Return the storage size in bytes.
     pub fn get_storage_size_bytes(&self) -> Result<usize> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.get_storage_size_bytes(),
-            Blobstore::Logstore(storage) => storage.get_storage_size_bytes(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.get_storage_size_bytes(),
+            BlobstoreInner::Logstore(storage) => storage.get_storage_size_bytes(),
         }
     }
 
-    pub fn get_value<P: AccessPattern>(
-        &self,
-        point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
-    ) -> Result<Option<V>> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.get_value::<P>(point_offset, hw_counter),
-            Blobstore::Logstore(storage) => storage.get_value::<P>(point_offset, hw_counter),
+    pub fn get_value<P: AccessPattern>(&self, point_offset: PointOffset) -> Result<Option<V>> {
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.get_value::<P>(point_offset),
+            BlobstoreInner::Logstore(storage) => storage.get_value::<P>(point_offset),
         }
     }
 
@@ -232,11 +300,10 @@ where
     pub fn get_value_bytes<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<Vec<u8>>> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.get_value_bytes::<P>(point_offset, hw_counter),
-            Blobstore::Logstore(storage) => storage.get_value_bytes::<P>(point_offset, hw_counter),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.get_value_bytes::<P>(point_offset),
+            BlobstoreInner::Logstore(storage) => storage.get_value_bytes::<P>(point_offset),
         }
     }
 
@@ -247,19 +314,19 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         callback: impl FnMut(U, PointOffset, Option<V>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
         U: UserData,
         E: From<BlobstoreError>,
     {
-        match self {
-            Blobstore::Gridstore(storage) => {
-                storage.read_values::<P, U, E>(point_offsets, callback, hw_counter_cell)
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => {
+                storage.read_values::<P, U, E>(point_offsets, callback, hw_metric)
             }
-            Blobstore::Logstore(storage) => {
-                storage.read_values::<P, U, E>(point_offsets, callback, hw_counter_cell)
+            BlobstoreInner::Logstore(storage) => {
+                storage.read_values::<P, U, E>(point_offsets, callback, hw_metric)
             }
         }
     }
@@ -272,49 +339,50 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         callback: impl FnMut(U, PointOffset, Option<&[u8]>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
         U: UserData,
         E: From<BlobstoreError>,
     {
-        match self {
-            Blobstore::Gridstore(storage) => {
-                storage.read_values_bytes::<P, U, E>(point_offsets, callback, hw_counter_cell)
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => {
+                storage.read_values_bytes::<P, U, E>(point_offsets, callback, hw_metric)
             }
-            Blobstore::Logstore(storage) => {
-                storage.read_values_bytes::<P, U, E>(point_offsets, callback, hw_counter_cell)
+            BlobstoreInner::Logstore(storage) => {
+                storage.read_values_bytes::<P, U, E>(point_offsets, callback, hw_metric)
             }
         }
     }
 
     #[cfg(test)]
     pub fn get_pointer(&self, point_offset: PointOffset) -> Option<ValuePointer> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.get_pointer(point_offset),
-            Blobstore::Logstore(storage) => storage.get_pointer(point_offset),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.get_pointer(point_offset),
+            BlobstoreInner::Logstore(storage) => storage.get_pointer(point_offset),
         }
     }
 
     pub fn max_point_offset(&self) -> PointOffset {
-        match self {
-            Blobstore::Gridstore(storage) => storage.max_point_offset(),
-            Blobstore::Logstore(storage) => storage.max_point_offset(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.max_point_offset(),
+            BlobstoreInner::Logstore(storage) => storage.max_point_offset(),
         }
     }
 
-    /// Iterate over all values and execute callback for each one. Missing values are skipped.
+    /// Iterate over all values in ascending order of point offsets and execute callback for each
+    /// one. Missing values are skipped.
     ///
     /// Return `false` from the callback to stop iteration early.
-    pub fn iter<F, E>(&self, callback: F, hw_counter: HwMetricRefCounter) -> Result<(), E>
+    pub fn iter<F, E>(&self, callback: F, hw_metric: HwMetric) -> Result<(), E>
     where
         F: FnMut(PointOffset, V) -> Result<bool, E>,
         E: From<BlobstoreError>,
     {
-        match self {
-            Blobstore::Gridstore(storage) => storage.iter(callback, hw_counter),
-            Blobstore::Logstore(storage) => storage.iter(callback, hw_counter),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.iter(callback, hw_metric),
+            BlobstoreInner::Logstore(storage) => storage.iter(callback, hw_metric),
         }
     }
 }
@@ -322,25 +390,25 @@ where
 impl<V, S: UniversalWrite + UniversalAppend + 'static> Blobstore<V, S> {
     /// Create flusher that durably persists all pending changes when invoked.
     pub fn flusher(&self) -> Flusher {
-        match self {
-            Blobstore::Gridstore(storage) => storage.flusher(),
-            Blobstore::Logstore(storage) => storage.flusher(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.flusher(),
+            BlobstoreInner::Logstore(storage) => storage.flusher(),
         }
     }
 
     /// Populate all parts of the storage into the RAM cache.
     pub fn populate(&self) -> Result<()> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.populate(),
-            Blobstore::Logstore(storage) => storage.populate(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.populate(),
+            BlobstoreInner::Logstore(storage) => storage.populate(),
         }
     }
 
     /// Drop disk cache.
     pub fn clear_cache(&self) -> crate::blobstore::Result<()> {
-        match self {
-            Blobstore::Gridstore(storage) => storage.clear_cache(),
-            Blobstore::Logstore(storage) => storage.clear_cache(),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage.clear_cache(),
+            BlobstoreInner::Logstore(storage) => storage.clear_cache(),
         }
     }
 }
@@ -349,25 +417,25 @@ impl<V, S: UniversalWrite + UniversalAppend + 'static> Blobstore<V, S> {
 impl<V, S: UniversalWrite + UniversalAppend + 'static> Blobstore<V, S> {
     /// Get the inner Gridstore (mutable mode storage), panics if the storage is in another mode.
     fn as_gridstore(&self) -> &Gridstore<V, S> {
-        match self {
-            Blobstore::Gridstore(storage) => storage,
-            Blobstore::Logstore(_) => panic!("storage is not in mutable mode"),
+        match &self.inner {
+            BlobstoreInner::Gridstore(storage) => storage,
+            BlobstoreInner::Logstore(_) => panic!("storage is not in mutable mode"),
         }
     }
 
     /// Get the inner Gridstore (mutable mode storage), panics if the storage is in another mode.
     fn as_gridstore_mut(&mut self) -> &mut Gridstore<V, S> {
-        match self {
-            Blobstore::Gridstore(storage) => storage,
-            Blobstore::Logstore(_) => panic!("storage is not in mutable mode"),
+        match &mut self.inner {
+            BlobstoreInner::Gridstore(storage) => storage,
+            BlobstoreInner::Logstore(_) => panic!("storage is not in mutable mode"),
         }
     }
 
     /// Get the inner Logstore (append-only mode storage), panics if the storage is in another mode.
     fn as_logstore(&self) -> &Logstore<V, S> {
-        match self {
-            Blobstore::Gridstore(_) => panic!("storage is not in append-only mode"),
-            Blobstore::Logstore(storage) => storage,
+        match &self.inner {
+            BlobstoreInner::Gridstore(_) => panic!("storage is not in append-only mode"),
+            BlobstoreInner::Logstore(storage) => storage,
         }
     }
 }

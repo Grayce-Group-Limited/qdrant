@@ -1,8 +1,8 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::Sequential;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use super::ReadOnlyAppendableGeoIndex;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
@@ -10,14 +10,20 @@ use crate::segment::index::field_index::LiveReload;
 use crate::segment::types::{GeoPoint, RawGeoPoint};
 
 impl<S: UniversalRead> LiveReload for ReadOnlyAppendableGeoIndex<S> {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        Ok(self.storage.live_preload(fs)?)
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         self.storage.live_reload(fs)?;
 
@@ -37,10 +43,13 @@ impl<S: UniversalRead> LiveReload for ReadOnlyAppendableGeoIndex<S> {
                         .into_iter()
                         .map(GeoPoint::from)
                         .collect::<Vec<_>>();
-                    in_memory_index.add_many_geo_points(point_offset, geo_points, hw_counter)?;
+                    // A retried reload replays offsets an earlier, failed attempt
+                    // already indexed: drop them first so the replay is idempotent.
+                    in_memory_index.remove_point(point_offset)?;
+                    in_memory_index.add_many_geo_points(point_offset, geo_points)?;
                     Ok(true)
                 },
-                hw_counter.payload_index_io_read_counter(),
+                Some(HwMetric::PayloadIndexIoRead),
             )?;
 
         Ok(())

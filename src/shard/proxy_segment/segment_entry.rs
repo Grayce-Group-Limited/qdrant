@@ -4,31 +4,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use ahash::{AHashMap, AHashSet};
+use crate::common::flags::feature_flags;
 use crate::common::types::{DeferredBehavior, TelemetryDetail};
 use crate::segment::common::Flusher;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, SegmentFailedState,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, SegmentFailedState};
 use crate::segment::data_types::build_index_result::BuildFieldIndexResult;
 use crate::segment::data_types::facets::{FacetParams, FacetValue};
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::data_types::order_by::OrderValue;
-use crate::segment::data_types::query_context::{
-    FormulaContext, QueryContext, SegmentQueryContext,
-};
+use crate::segment::data_types::query_context::{FormulaContext, QueryContext, SegmentQueryContext};
 use crate::segment::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::segment::data_types::vector_name_config::VectorNameConfig;
 use crate::segment::data_types::vectors::{QueryVector, VectorInternal};
 use crate::segment::entry::StorageSegmentEntry;
-use crate::segment::entry::entry_point::{
-    NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry,
-};
+use crate::segment::entry::entry_point::{NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry};
+use crate::segment::index::field_index::full_text_index::Bm25Params;
 use crate::segment::index::field_index::{CardinalityEstimation, FieldIndex};
 use crate::segment::json_path::JsonPath;
 use crate::segment::telemetry::SegmentTelemetry;
 use crate::segment::types::*;
-use ahash::AHashMap;
 use uuid::Uuid;
 
 use super::{ProxyDeletedPoint, ProxyIndexChange, ProxySegment};
@@ -45,12 +40,13 @@ impl ProxySegment {
         point_ids: &[PointIdType],
     ) -> (std::borrow::Cow<'a, WithVector>, Vec<PointIdType>) {
         let with_vector = self
-            .changed_vector_names
+            .pending_changes
+            .vector_name_changes()
             .redact_with_vector(with_vector, &self.wrapped_config);
         let filtered_point_ids = point_ids
             .iter()
             .copied()
-            .filter(|id| !self.deleted_points.contains_key(id))
+            .filter(|id| !self.pending_changes.deleted_points().contains_key(id))
             .collect();
         (with_vector, filtered_point_ids)
     }
@@ -70,7 +66,11 @@ impl ProxySegment {
         let mut removed_num_indexed = 0usize;
         let mut removed_num_deleted = 0usize;
         vector_data.retain(|name, info| {
-            if self.changed_vector_names.is_wrapped_data_stale(name) {
+            if self
+                .pending_changes
+                .vector_name_changes()
+                .is_wrapped_data_stale(name)
+            {
                 removed_num_vectors += info.num_vectors;
                 removed_num_indexed += info.num_indexed_vectors;
                 removed_num_deleted += info.num_deleted_vectors;
@@ -81,7 +81,7 @@ impl ProxySegment {
         });
 
         let vector_name_count = vector_data.len();
-        let deleted_points_count = self.deleted_points.len();
+        let deleted_points_count = self.pending_changes.deleted_points().len();
 
         // Best estimate: start from wrapped aggregate, subtract what we just
         // removed (stale vectors) and what the proxy deleted (per-point
@@ -145,7 +145,8 @@ impl ReadSegmentEntry for ProxySegment {
         // is deleted. This also prevents `move_if_exists` from moving an old point
         // into the write segment again.
         if self
-            .deleted_points
+            .pending_changes
+            .deleted_points()
             .get(&point_id)
             .is_some_and(|delete| wrapped_version <= delete.local_version)
         {
@@ -171,7 +172,11 @@ impl ReadSegmentEntry for ProxySegment {
         // would error on a dimensionality mismatch). Short-circuit to an
         // empty result-per-query batch — semantically the new vector has no
         // points indexed in this segment yet.
-        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+        if self
+            .pending_changes
+            .vector_name_changes()
+            .is_wrapped_data_stale(vector_name)
+        {
             return Ok(vec![Vec::new(); vectors.len()]);
         }
 
@@ -179,16 +184,17 @@ impl ReadSegmentEntry for ProxySegment {
         // with a different schema, so the wrapped segment doesn't return
         // stale data for them. `Cow::Borrowed` in the common case.
         let with_vector = self
-            .changed_vector_names
+            .pending_changes
+            .vector_name_changes()
             .redact_with_vector(with_vector, &self.wrapped_config);
         let with_vector = with_vector.as_ref();
 
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
         // Some point might be deleted after temporary segment creation
         // We need to prevent them from being found by search request
         // That is why we need to pass additional filter for deleted points
-        let do_update_filter = !self.deleted_points.is_empty();
+        let do_update_filter = !self.pending_changes.deleted_points().is_empty();
 
         let wrapped_results = if do_update_filter {
             // If we are wrapping a segment with deleted points,
@@ -211,7 +217,7 @@ impl ReadSegmentEntry for ProxySegment {
             } else {
                 let wrapped_filter = Self::add_deleted_points_condition_to_filter(
                     filter,
-                    self.deleted_points.keys().copied(),
+                    self.pending_changes.deleted_points().keys().copied(),
                 );
 
                 self.wrapped_segment.get().read().search_batch(
@@ -240,25 +246,103 @@ impl ReadSegmentEntry for ProxySegment {
         Ok(wrapped_results)
     }
 
+    fn score_bm25(
+        &self,
+        field: PayloadKeyTypeRef,
+        terms: &[String],
+        params: Bm25Params,
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        filter: Option<&Filter>,
+        top: usize,
+        query_context: &SegmentQueryContext,
+    ) -> OperationResult<Vec<ScoredPoint>> {
+        // Like `search_batch` on a stale vector: the index the proxy presents
+        // for `field` is not the wrapped one, and holds no points here yet.
+        if self.is_wrapped_index_stale(field) {
+            return Ok(Vec::new());
+        }
+
+        // Same exclusions as `search_batch`: redacted vector names, and points
+        // deleted after the proxy was created. The text statistics in
+        // `query_context` still count those points, as they do for every
+        // proxy, see `fill_query_context`.
+        let with_vector = self
+            .pending_changes
+            .vector_name_changes()
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let with_vector = with_vector.as_ref();
+
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
+
+        let wrapped = self.wrapped_segment.get();
+        let wrapped = wrapped.read();
+        if self.pending_changes.deleted_points().is_empty() {
+            return wrapped.score_bm25(
+                field,
+                terms,
+                params,
+                with_payload,
+                with_vector,
+                filter.as_deref(),
+                top,
+                query_context,
+            );
+        }
+        if let Some(deleted_points) = self.deleted_mask.as_ref() {
+            let query_context_with_deleted =
+                query_context.fork().with_deleted_points(deleted_points);
+            wrapped.score_bm25(
+                field,
+                terms,
+                params,
+                with_payload,
+                with_vector,
+                filter.as_deref(),
+                top,
+                &query_context_with_deleted,
+            )
+        } else {
+            let wrapped_filter = Self::add_deleted_points_condition_to_filter(
+                filter,
+                self.pending_changes.deleted_points().keys().copied(),
+            );
+            wrapped.score_bm25(
+                field,
+                terms,
+                params,
+                with_payload,
+                with_vector,
+                Some(&wrapped_filter),
+                top,
+                query_context,
+            )
+        }
+    }
+
     fn rescore_with_formula(
         &self,
         formula_ctx: Arc<FormulaContext>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Vec<ScoredPoint>> {
         // Run rescore in wrapped segment
         let wrapped_results = self
             .wrapped_segment
             .get()
             .read()
-            .rescore_with_formula(formula_ctx, hw_counter)?;
+            .rescore_with_formula(formula_ctx)?;
 
         let result = {
-            if self.deleted_points.is_empty() {
+            if self.pending_changes.deleted_points().is_empty() {
                 wrapped_results
             } else {
                 wrapped_results
                     .into_iter()
-                    .filter(|point| !self.deleted_points.contains_key(&point.id))
+                    .filter(|point| {
+                        !self
+                            .pending_changes
+                            .deleted_points()
+                            .contains_key(&point.id)
+                    })
                     .collect()
             }
         };
@@ -270,14 +354,8 @@ impl ReadSegmentEntry for ProxySegment {
         &self,
         vector_name: &VectorName,
         point_id: PointIdType,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<VectorInternal>> {
-        self.vector_with_behavior(
-            vector_name,
-            point_id,
-            DeferredBehavior::VisibleOnly,
-            hw_counter,
-        )
+        self.vector_with_behavior(vector_name, point_id, DeferredBehavior::VisibleOnly)
     }
 
     fn vector_with_behavior(
@@ -285,34 +363,36 @@ impl ReadSegmentEntry for ProxySegment {
         vector_name: &VectorName,
         point_id: PointIdType,
         deferred_behavior: DeferredBehavior,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<VectorInternal>> {
         // The proxy queues a delete or schema-superseding create for this
         // vector — the wrapped's stored data is no longer authoritative.
         // Treat the lookup as if the point had no value for this vector.
         // `all_vectors` enumerates names and skips `None`s, so this also
         // hides stale entries from the per-point vector dump.
-        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+        if self
+            .pending_changes
+            .vector_name_changes()
+            .is_wrapped_data_stale(vector_name)
+        {
             return Ok(None);
         }
 
-        if self.deleted_points.contains_key(&point_id) {
+        if self
+            .pending_changes
+            .deleted_points()
+            .contains_key(&point_id)
+        {
             Ok(None)
         } else {
             self.wrapped_segment.get().read().vector_with_behavior(
                 vector_name,
                 point_id,
                 deferred_behavior,
-                hw_counter,
             )
         }
     }
 
-    fn all_vectors(
-        &self,
-        point_id: PointIdType,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<NamedVectors<'_>> {
+    fn all_vectors(&self, point_id: PointIdType) -> OperationResult<NamedVectors<'_>> {
         let mut result = NamedVectors::default();
         let wrapped = self.wrapped_segment.get();
         let wrapped_guard = wrapped.read();
@@ -330,30 +410,24 @@ impl ReadSegmentEntry for ProxySegment {
         drop(wrapped_guard);
 
         for vector_name in vector_names {
-            if let Some(vector) = self.vector_with_behavior(
-                &vector_name,
-                point_id,
-                DeferredBehavior::VisibleOnly,
-                hw_counter,
-            )? {
+            if let Some(vector) =
+                self.vector_with_behavior(&vector_name, point_id, DeferredBehavior::VisibleOnly)?
+            {
                 result.insert(vector_name, vector);
             }
         }
         Ok(result)
     }
 
-    fn payload(
-        &self,
-        point_id: PointIdType,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<Payload> {
-        if self.deleted_points.contains_key(&point_id) {
+    fn payload(&self, point_id: PointIdType) -> OperationResult<Payload> {
+        if self
+            .pending_changes
+            .deleted_points()
+            .contains_key(&point_id)
+        {
             Ok(Payload::default())
         } else {
-            self.wrapped_segment
-                .get()
-                .read()
-                .payload(point_id, hw_counter)
+            self.wrapped_segment.get().read().payload(point_id)
         }
     }
 
@@ -362,7 +436,6 @@ impl ReadSegmentEntry for ProxySegment {
         point_ids: &[PointIdType],
         with_payload: &WithPayload,
         with_vector: &WithVector,
-        hw_counter: &HardwareCounterCell,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>> {
@@ -372,7 +445,39 @@ impl ReadSegmentEntry for ProxySegment {
             &filtered_point_ids,
             with_payload,
             with_vector.as_ref(),
-            hw_counter,
+            is_stopped,
+            deferred_behavior,
+        )
+    }
+
+    /// Like [`Self::retrieve`]: the wrapped segment's records, with the vectors
+    /// redacted and without the points marked for deletion here.
+    fn retrieve_at(
+        &self,
+        points: &[PointAtOffset],
+        with_payload: &WithPayload,
+        with_vector: &WithVector,
+        is_stopped: &AtomicBool,
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>> {
+        let with_vector = self
+            .pending_changes
+            .vector_name_changes()
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let points: Vec<_> = points
+            .iter()
+            .filter(|point| {
+                !self
+                    .pending_changes
+                    .deleted_points()
+                    .contains_key(&point.id)
+            })
+            .copied()
+            .collect();
+        self.wrapped_segment.get().read().retrieve_at(
+            &points,
+            with_payload,
+            with_vector.as_ref(),
             is_stopped,
             deferred_behavior,
         )
@@ -381,9 +486,7 @@ impl ReadSegmentEntry for ProxySegment {
     fn retrieve_raw(
         &self,
         point_ids: &[PointIdType],
-        with_payload: &WithPayload,
         with_vector: &WithVector,
-        hw_counter: &HardwareCounterCell,
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecordRaw>> {
@@ -391,9 +494,7 @@ impl ReadSegmentEntry for ProxySegment {
             self.redact_and_filter_for_retrieve(with_vector, point_ids);
         self.wrapped_segment.get().read().retrieve_raw(
             &filtered_point_ids,
-            with_payload,
             with_vector.as_ref(),
-            hw_counter,
             is_stopped,
             deferred_behavior,
         )
@@ -405,31 +506,28 @@ impl ReadSegmentEntry for ProxySegment {
         limit: Option<usize>,
         filter: Option<&'a Filter>,
         is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<PointIdType>> {
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
-        if self.deleted_points.is_empty() {
+        if self.pending_changes.deleted_points().is_empty() {
             self.wrapped_segment.get().read().read_filtered(
                 offset,
                 limit,
                 filter.as_deref(),
                 is_stopped,
-                hw_counter,
                 deferred_behavior,
             )
         } else {
             let wrapped_filter = Self::add_deleted_points_condition_to_filter(
                 filter,
-                self.deleted_points.keys().copied(),
+                self.pending_changes.deleted_points().keys().copied(),
             );
             self.wrapped_segment.get().read().read_filtered(
                 offset,
                 limit,
                 Some(&wrapped_filter),
                 is_stopped,
-                hw_counter,
                 deferred_behavior,
             )
         }
@@ -441,31 +539,28 @@ impl ReadSegmentEntry for ProxySegment {
         filter: Option<&'a Filter>,
         order_by: &'a crate::segment::data_types::order_by::OrderBy,
         is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<Vec<(OrderValue, PointIdType)>> {
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
-        let read_points = if self.deleted_points.is_empty() {
+        let read_points = if self.pending_changes.deleted_points().is_empty() {
             self.wrapped_segment.get().read().read_ordered_filtered(
                 limit,
                 filter.as_deref(),
                 order_by,
                 is_stopped,
-                hw_counter,
                 deferred_behavior,
             )?
         } else {
             let wrapped_filter = Self::add_deleted_points_condition_to_filter(
                 filter,
-                self.deleted_points.keys().copied(),
+                self.pending_changes.deleted_points().keys().copied(),
             );
             self.wrapped_segment.get().read().read_ordered_filtered(
                 limit,
                 Some(&wrapped_filter),
                 order_by,
                 is_stopped,
-                hw_counter,
                 deferred_behavior,
             )?
         };
@@ -477,27 +572,24 @@ impl ReadSegmentEntry for ProxySegment {
         limit: usize,
         filter: Option<&'a Filter>,
         is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Vec<PointIdType>> {
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
-        if self.deleted_points.is_empty() {
+        if self.pending_changes.deleted_points().is_empty() {
             self.wrapped_segment.get().read().read_random_filtered(
                 limit,
                 filter.as_deref(),
                 is_stopped,
-                hw_counter,
             )
         } else {
             let wrapped_filter = Self::add_deleted_points_condition_to_filter(
                 filter,
-                self.deleted_points.keys().copied(),
+                self.pending_changes.deleted_points().keys().copied(),
             );
             self.wrapped_segment.get().read().read_random_filtered(
                 limit,
                 Some(&wrapped_filter),
                 is_stopped,
-                hw_counter,
             )
         }
     }
@@ -505,12 +597,12 @@ impl ReadSegmentEntry for ProxySegment {
     /// Read points in [from; to) range
     fn read_range(&self, from: Option<PointIdType>, to: Option<PointIdType>) -> Vec<PointIdType> {
         let read_points = self.wrapped_segment.get().read().read_range(from, to);
-        if self.deleted_points.is_empty() {
+        if self.pending_changes.deleted_points().is_empty() {
             read_points
         } else {
             read_points
                 .into_iter()
-                .filter(|idx| !self.deleted_points.contains_key(idx))
+                .filter(|idx| !self.pending_changes.deleted_points().contains_key(idx))
                 .collect()
         }
     }
@@ -520,15 +612,13 @@ impl ReadSegmentEntry for ProxySegment {
         key: &JsonPath,
         filter: Option<&Filter>,
         is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<BTreeSet<FacetValue>> {
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
-        let values = self.wrapped_segment.get().read().unique_values(
-            key,
-            filter.as_deref(),
-            is_stopped,
-            hw_counter,
-        )?;
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
+        let values =
+            self.wrapped_segment
+                .get()
+                .read()
+                .unique_values(key, filter.as_deref(), is_stopped)?;
         Ok(values)
     }
 
@@ -536,21 +626,20 @@ impl ReadSegmentEntry for ProxySegment {
         &self,
         request: &FacetParams,
         is_stopped: &AtomicBool,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<HashMap<FacetValue, usize>> {
         let filter = request
             .filter
             .as_ref()
-            .map(|f| self.changed_vector_names.redact_filter(f));
+            .map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
-        let hits = if self.deleted_points.is_empty() {
+        let hits = if self.pending_changes.deleted_points().is_empty() {
             match filter {
                 // No filter, or filter unchanged — use original request as-is.
                 None | Some(std::borrow::Cow::Borrowed(_)) => self
                     .wrapped_segment
                     .get()
                     .read()
-                    .facet(request, is_stopped, hw_counter)?,
+                    .facet(request, is_stopped)?,
                 // Filter was redacted — build a new request with the owned filter.
                 Some(std::borrow::Cow::Owned(f)) => {
                     let new_request = FacetParams {
@@ -560,13 +649,13 @@ impl ReadSegmentEntry for ProxySegment {
                     self.wrapped_segment
                         .get()
                         .read()
-                        .facet(&new_request, is_stopped, hw_counter)?
+                        .facet(&new_request, is_stopped)?
                 }
             }
         } else {
             let wrapped_filter = Self::add_deleted_points_condition_to_filter(
                 filter,
-                self.deleted_points.keys().copied(),
+                self.pending_changes.deleted_points().keys().copied(),
             );
             let new_request = FacetParams {
                 filter: Some(wrapped_filter),
@@ -575,14 +664,17 @@ impl ReadSegmentEntry for ProxySegment {
             self.wrapped_segment
                 .get()
                 .read()
-                .facet(&new_request, is_stopped, hw_counter)?
+                .facet(&new_request, is_stopped)?
         };
 
         Ok(hits)
     }
 
     fn has_point(&self, point_id: PointIdType, deferred_behavior: DeferredBehavior) -> bool {
-        !self.deleted_points.contains_key(&point_id)
+        !self
+            .pending_changes
+            .deleted_points()
+            .contains_key(&point_id)
             && self
                 .wrapped_segment
                 .get()
@@ -590,12 +682,47 @@ impl ReadSegmentEntry for ProxySegment {
                 .has_point(point_id, deferred_behavior)
     }
 
+    fn has_points(
+        &self,
+        point_ids: &[PointIdType],
+        deferred_behavior: DeferredBehavior,
+    ) -> OperationResult<AHashSet<PointIdType>> {
+        let mut held = self
+            .wrapped_segment
+            .get()
+            .read()
+            .has_points(point_ids, deferred_behavior)?;
+        let deleted_points = self.pending_changes.deleted_points();
+        held.retain(|point_id| !deleted_points.contains_key(point_id));
+        Ok(held)
+    }
+
+    /// Like [`Self::point_version`]: the wrapped segment's versions, without
+    /// those already marked for deletion at a newer version.
+    fn point_versions(
+        &self,
+        point_ids: &[PointIdType],
+    ) -> OperationResult<AHashMap<PointIdType, SeqNumberType>> {
+        let mut versions = self
+            .wrapped_segment
+            .get()
+            .read()
+            .point_versions(point_ids)?;
+        let deleted_points = self.pending_changes.deleted_points();
+        versions.retain(|point_id, version| {
+            !deleted_points
+                .get(point_id)
+                .is_some_and(|delete| *version <= delete.local_version)
+        });
+        Ok(versions)
+    }
+
     fn is_empty(&self) -> bool {
         self.wrapped_segment.get().read().is_empty()
     }
 
     fn available_point_count(&self) -> usize {
-        let deleted_points_count = self.deleted_points.len();
+        let deleted_points_count = self.pending_changes.deleted_points().len();
         let wrapped_segment_count = self.wrapped_segment.get().read().available_point_count();
         wrapped_segment_count.saturating_sub(deleted_points_count)
     }
@@ -609,7 +736,8 @@ impl ReadSegmentEntry for ProxySegment {
 
         // Amount of visible points that are deleted in this proxy.
         let deleted_visible = self
-            .deleted_points
+            .pending_changes
+            .deleted_points()
             .len()
             .saturating_sub(self.deleted_deferred_count);
 
@@ -617,7 +745,8 @@ impl ReadSegmentEntry for ProxySegment {
     }
 
     fn deleted_point_count(&self) -> usize {
-        self.wrapped_segment.get().read().deleted_point_count() + self.deleted_points.len()
+        self.wrapped_segment.get().read().deleted_point_count()
+            + self.pending_changes.deleted_points().len()
     }
 
     fn available_vectors_size_in_bytes(&self, vector_name: &VectorName) -> OperationResult<usize> {
@@ -626,7 +755,11 @@ impl ReadSegmentEntry for ProxySegment {
         // any new schema has no points indexed in this segment yet. Also
         // avoids calling into the wrapped with a name whose query may now
         // mean a different shape.
-        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+        if self
+            .pending_changes
+            .vector_name_changes()
+            .is_wrapped_data_stale(vector_name)
+        {
             return Ok(0);
         }
 
@@ -639,7 +772,7 @@ impl ReadSegmentEntry for ProxySegment {
         let stored_points = wrapped_count;
         // because we don't know the exact size of deleted vectors, we assume that they are the same avg size as the wrapped ones
         if stored_points > 0 {
-            let deleted_points_count = self.deleted_points.len();
+            let deleted_points_count = self.pending_changes.deleted_points().len();
             let available_points = stored_points.saturating_sub(deleted_points_count);
             Ok(
                 ((wrapped_size as u128) * available_points as u128 / stored_points as u128)
@@ -653,12 +786,12 @@ impl ReadSegmentEntry for ProxySegment {
     fn estimate_point_count<'a>(
         &'a self,
         filter: Option<&'a Filter>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<CardinalityEstimation> {
-        let filter = filter.map(|f| self.changed_vector_names.redact_filter(f));
+        let filter = filter.map(|f| self.pending_changes.vector_name_changes().redact_filter(f));
 
         let deleted_point_count = self
-            .deleted_points
+            .pending_changes
+            .deleted_points()
             .len()
             .saturating_sub(self.deleted_deferred_count);
 
@@ -666,7 +799,7 @@ impl ReadSegmentEntry for ProxySegment {
             let wrapped_segment = self.wrapped_segment.get();
             let wrapped_segment_guard = wrapped_segment.read();
             (
-                wrapped_segment_guard.estimate_point_count(filter.as_deref(), hw_counter)?,
+                wrapped_segment_guard.estimate_point_count(filter.as_deref())?,
                 wrapped_segment_guard.available_point_count_without_deferred(),
             )
         };
@@ -724,7 +857,7 @@ impl ReadSegmentEntry for ProxySegment {
     fn get_indexed_fields(&self) -> HashMap<PayloadKeyType, PayloadFieldSchema> {
         let mut indexed_fields = self.wrapped_segment.get().read().get_indexed_fields();
 
-        for (field_name, change) in self.changed_indexes.iter_unordered() {
+        for (field_name, change) in self.pending_changes.index_changes().iter_unordered() {
             match change {
                 ProxyIndexChange::Create(schema, _) => {
                     indexed_fields.insert(field_name.to_owned(), schema.to_owned());
@@ -754,15 +887,35 @@ impl ReadSegmentEntry for ProxySegment {
     }
 
     fn fill_query_context(&self, query_context: &mut QueryContext) -> OperationResult<()> {
+        // A text field whose wrapped index is stale contributes nothing, as it
+        // scores nothing: its statistics are reverted to what they were before
+        // the wrapped segment filled them.
+        let stale_indexes_to_restore: Vec<_> = query_context
+            .mut_text_stats()
+            .iter()
+            .filter(|(field, _)| self.is_wrapped_index_stale(field))
+            .map(|(field, stats)| (field.clone(), stats.clone()))
+            .collect();
+
         // Information from temporary segment is not too important for query context
-        self.wrapped_segment
+        let filled = self
+            .wrapped_segment
             .get()
             .read()
-            .fill_query_context(query_context)
+            .fill_query_context(query_context);
+
+        // restore the text stats, so it is not affected by stalled indexes
+        for (field, stats) in stale_indexes_to_restore {
+            query_context.mut_text_stats().insert(field, stats);
+        }
+        filled
     }
 
     fn point_is_deferred(&self, point_id: PointIdType) -> bool {
-        !self.deleted_points.contains_key(&point_id)
+        !self
+            .pending_changes
+            .deleted_points()
+            .contains_key(&point_id)
             && self
                 .wrapped_segment
                 .get()
@@ -773,7 +926,7 @@ impl ReadSegmentEntry for ProxySegment {
     fn deferred_point_ids(&self) -> Vec<PointIdType> {
         let mut ids = self.wrapped_segment.get().read().deferred_point_ids();
         if self.deleted_deferred_count > 0 {
-            ids.retain(|point_id| !self.deleted_points.contains_key(point_id));
+            ids.retain(|point_id| !self.pending_changes.deleted_points().contains_key(point_id));
         }
         ids
     }
@@ -801,17 +954,51 @@ impl StorageSegmentEntry for ProxySegment {
     }
 
     fn persistent_version(&self) -> SeqNumberType {
-        self.wrapped_segment.get().read().persistent_version()
+        if !feature_flags().persist_proxy_segments {
+            return self.wrapped_segment.get().read().persistent_version();
+        }
+
+        // Everything this proxy buffers at or below the persisted pending changes version is
+        // durable in the pending changes log, on top of whatever the wrapped segment persisted
+        // itself. Reporting it here is what allows the WAL to be acknowledged past operations
+        // that only live in this proxy: on a restart the log is replayed onto the segment
+        // instead of replaying the WAL.
+        cmp::max(
+            self.wrapped_segment.get().read().persistent_version(),
+            self.pending_changes.persisted_version(),
+        )
     }
 
-    fn flusher(&self, force: bool) -> Option<Flusher> {
-        let wrapped_segment = self.wrapped_segment.get();
-        let wrapped_segment_guard = wrapped_segment.read();
-        wrapped_segment_guard.flusher(force)
+    fn flusher(&self, force: bool, up_to: Option<SeqNumberType>) -> Option<Flusher> {
+        let wrapped_flusher = self.wrapped_segment.get().read().flusher(force, up_to);
+        let pending_changes_flusher = self.pending_changes.flusher(self.version, up_to);
+
+        match (wrapped_flusher, pending_changes_flusher) {
+            (None, None) => None,
+            (wrapped_flusher, pending_changes_flusher) => Some(Box::new(move || {
+                if let Some(wrapped_flusher) = wrapped_flusher {
+                    wrapped_flusher()?;
+                }
+                if let Some(pending_changes_flusher) = pending_changes_flusher
+                    && feature_flags().persist_proxy_segments
+                {
+                    pending_changes_flusher()?;
+                }
+                Ok(())
+            })),
+        }
     }
 
     fn drop_data(self) -> OperationResult<()> {
-        self.wrapped_segment.drop_data()
+        let ProxySegment {
+            wrapped_segment,
+            pending_changes,
+            ..
+        } = self;
+        // Drop the pending changes first: this waits for any in-flight pending changes flusher,
+        // so it cannot append to the segment directory while it is being deleted
+        drop(pending_changes);
+        wrapped_segment.drop_data()
     }
 
     fn data_path(&self) -> PathBuf {
@@ -825,7 +1012,6 @@ impl SegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         point_id: PointIdType,
         _vectors: NamedVectors,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Upsert is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -837,7 +1023,6 @@ impl SegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         point_id: PointIdType,
         _vectors: &[(VectorNameBuf, Vec<u8>)],
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Upsert is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -851,7 +1036,6 @@ impl SegmentEntry for ProxySegment {
         _raw_vectors: &[(VectorNameBuf, Vec<u8>)],
         _updated_vectors: NamedVectors,
         _payload: &Payload,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Upsert is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -863,7 +1047,6 @@ impl SegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         point_id: PointIdType,
         _vectors: NamedVectors,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Update vectors is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -887,7 +1070,6 @@ impl SegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         point_id: PointIdType,
         _full_payload: &Payload,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Set full payload is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -900,7 +1082,6 @@ impl SegmentEntry for ProxySegment {
         point_id: PointIdType,
         _payload: &Payload,
         _key: &Option<JsonPath>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Set payload is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -912,7 +1093,6 @@ impl SegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         point_id: PointIdType,
         _key: PayloadKeyTypeRef,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Delete payload is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -923,7 +1103,6 @@ impl SegmentEntry for ProxySegment {
         &mut self,
         op_num: SeqNumberType,
         point_id: PointIdType,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         Err(OperationError::service_error(format!(
             "Clear payload is disabled for proxy segments: operation {op_num} on point {point_id}",
@@ -936,7 +1115,6 @@ impl NonAppendableSegmentEntry for ProxySegment {
         &mut self,
         op_num: SeqNumberType,
         point_id: PointIdType,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<bool> {
         let mut was_deleted = false;
         let was_deferred_point;
@@ -955,7 +1133,7 @@ impl NonAppendableSegmentEntry for ProxySegment {
                 was_deferred_point = is_deferred;
 
                 if point_offset.is_some() {
-                    let prev = self.deleted_points.insert(
+                    let prev = self.pending_changes.register_delete_point(
                         point_id,
                         ProxyDeletedPoint {
                             local_version: op_num,
@@ -983,7 +1161,7 @@ impl NonAppendableSegmentEntry for ProxySegment {
                 was_deferred_point = is_deferred;
 
                 if has_point {
-                    let prev = self.deleted_points.insert(
+                    let prev = self.pending_changes.register_delete_point(
                         point_id,
                         ProxyDeletedPoint {
                             local_version: op_num,
@@ -1020,8 +1198,8 @@ impl NonAppendableSegmentEntry for ProxySegment {
         self.version = cmp::max(self.version, op_num);
 
         // Store index change to later propagate to optimized/wrapped segment
-        self.changed_indexes
-            .insert(key.clone(), ProxyIndexChange::Delete(op_num));
+        self.pending_changes
+            .register_index_change(key.clone(), ProxyIndexChange::Delete(op_num));
 
         Ok(true)
     }
@@ -1038,7 +1216,7 @@ impl NonAppendableSegmentEntry for ProxySegment {
 
         self.version = cmp::max(self.version, op_num);
 
-        self.changed_indexes.insert(
+        self.pending_changes.register_index_change(
             key.clone(),
             ProxyIndexChange::DeleteIfIncompatible(op_num, field_schema.clone()),
         );
@@ -1051,7 +1229,6 @@ impl NonAppendableSegmentEntry for ProxySegment {
         op_num: SeqNumberType,
         _key: PayloadKeyTypeRef,
         field_type: &PayloadFieldSchema,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<BuildFieldIndexResult> {
         if self.version() > op_num {
             return Ok(BuildFieldIndexResult::SkippedByVersion);
@@ -1077,8 +1254,8 @@ impl NonAppendableSegmentEntry for ProxySegment {
         self.version = cmp::max(self.version, op_num);
 
         // Store index change to later propagate to optimized/wrapped segment
-        self.changed_indexes
-            .insert(key, ProxyIndexChange::Create(field_schema, op_num));
+        self.pending_changes
+            .register_index_change(key, ProxyIndexChange::Create(field_schema, op_num));
 
         Ok(true)
     }
@@ -1095,10 +1272,10 @@ impl NonAppendableSegmentEntry for ProxySegment {
 
         self.version = cmp::max(self.version, op_num);
 
-        // `record_create` consults `wrapped_config` (and any earlier intent
+        // `register_vector_name_create` consults `wrapped_config` (and any earlier intent
         // recorded for this name) to compute `supersedes_wrapped`, so the
         // optimiser/propagator can clear stale wrapped storage when needed.
-        self.changed_vector_names.record_create(
+        self.pending_changes.register_vector_name_create(
             vector_name.to_owned(),
             vector_config.clone(),
             op_num,
@@ -1119,8 +1296,8 @@ impl NonAppendableSegmentEntry for ProxySegment {
 
         self.version = cmp::max(self.version, op_num);
 
-        self.changed_vector_names
-            .record_delete(vector_name.to_owned(), op_num);
+        self.pending_changes
+            .register_vector_name_delete(vector_name.to_owned(), op_num);
 
         Ok(true)
     }

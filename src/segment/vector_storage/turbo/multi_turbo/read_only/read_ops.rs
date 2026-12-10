@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
+use crate::common::ambient::hw::HwMetric;
 use crate::common::bitvec::BitSlice;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::types::{PointOffsetType, ScoreType};
 use crate::common::universal_io::{UniversalRead, UserData};
-use crate::quantization::EncodedStorage;
+use crate::quantization::EncodedStorageWrite;
 use crate::quantization::turboquant::EncodedQueryTQ;
 use smallvec::{SmallVec, smallvec};
 
@@ -16,15 +16,12 @@ use crate::segment::data_types::vectors::{
     MultiDenseVectorInternal, TypedMultiDenseVector, VectorElementType,
 };
 use crate::segment::spaces::metric::Metric;
-use crate::segment::spaces::simple::{
-    CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric,
-};
+use crate::segment::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
 use crate::segment::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
 use crate::segment::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::MultivectorMmapOffset;
+use crate::segment::vector_storage::turbo::shared;
 use crate::segment::vector_storage::vector_storage_base::VectorStorageRead;
-use crate::segment::vector_storage::{
-    MultiTQVectorStorageRead, TurboMultiScoring, VectorOffsetType,
-};
+use crate::segment::vector_storage::{MultiTQVectorStorageRead, TurboMultiScoring, VectorOffsetType};
 
 impl<S: UniversalRead> ReadOnlyChunkedMultiTurboVectorStorage<S> {
     /// Offset record for `key`, if the point exists.
@@ -115,11 +112,11 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyChunkedMultiTurboVectorStor
     }
 
     fn datatype(&self) -> VectorStorageDatatype {
-        VectorStorageDatatype::Turbo4
+        shared::storage_datatype(&self.quantizer)
     }
 
-    fn is_on_disk(&self) -> bool {
-        self.storage.is_on_disk()
+    fn is_cold(&self) -> bool {
+        self.storage.is_cold()
     }
 
     fn total_vector_count(&self) -> usize {
@@ -160,11 +157,10 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyChunkedMultiTurboVectorStor
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         self.for_each_record_range::<P, _>(keys, |user_data, key, records| {
             callback(user_data, key, self.dequantize_records(records));
         })
-        .expect("read TQ multivectors");
     }
 
     fn read_vector_bytes<P: AccessPattern, U: Copy + UserData>(
@@ -225,35 +221,10 @@ impl<S: UniversalRead> TurboMultiScoring for ReadOnlyChunkedMultiTurboVectorStor
             .collect()
     }
 
-    fn score_point_max_similarity(
-        &self,
-        query: &[EncodedQueryTQ],
-        key: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
-    ) -> ScoreType {
-        let Some(offset) = self.get_offset::<Random>(key) else {
-            log::error!("Multivector not found");
-            return ScoreType::NEG_INFINITY;
-        };
-
-        let records = self
-            .storage
-            .get_many::<Random>(offset.offset, offset.count as usize)
-            .expect("Multivector not found");
-
-        hw_counter
-            .cpu_counter()
-            .incr_delta(records.len() * query.len());
-        hw_counter.vector_io_read().incr_delta(records.len());
-
-        self.score_records_max_similarity(query, &records)
-    }
-
     fn score_internal_max_similarity(
         &self,
         point_a: PointOffsetType,
         point_b: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
     ) -> ScoreType {
         let (Some(offset_a), Some(offset_b)) = (
             self.get_offset::<Random>(point_a),
@@ -273,12 +244,9 @@ impl<S: UniversalRead> TurboMultiScoring for ReadOnlyChunkedMultiTurboVectorStor
             .get_many::<Random>(offset_b.offset, offset_b.count as usize)
             .expect("Multivector not found");
 
-        hw_counter
-            .cpu_counter()
-            .incr_delta(records_a.len() * offset_b.count as usize);
-        hw_counter
-            .vector_io_read()
-            .incr_delta(records_a.len() + records_b.len());
+        HwMetric::Cpu.bump(records_a.len() * offset_b.count as usize);
+        let mul = usize::from(self.storage.is_cold()); // Reads from RAM don't count as IO.
+        HwMetric::VectorIoRead.bump((records_a.len() + records_b.len()) * mul);
 
         let quantized_size = self.quantizer.quantized_size();
         let mut sum = 0.0;

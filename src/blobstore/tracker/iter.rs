@@ -1,12 +1,12 @@
 use std::mem::{align_of, size_of};
 
+use ahash::AHashMap;
 use crate::common::generic_consts::Random;
 use crate::common::universal_io::{ReadPipeline, UniversalRead, UserData};
-use ahash::AHashMap;
 
 use crate::blobstore::Result;
 use crate::blobstore::tracker::{
-    OptionalPointer, PointOffset, PointerUpdates, TrackerHeader, ValuePointer,
+    OptionalPointer, PointOffset, PointerUpdates, TrackerHeader, ValuePointer, decode_slot,
 };
 
 pub struct Iter<'a, U, I, S>
@@ -111,7 +111,7 @@ where
             unreachable!();
         };
 
-        let pointer = match pointer.to_option() {
+        let pointer = match decode_slot(pointer) {
             Some(pointer) => PointerItem::Valid(pointer),
             None => PointerItem::Empty,
         };
@@ -125,4 +125,13 @@ pub enum PointerItem {
     Valid(ValuePointer),
     Empty,
     OutOfRange,
+}
+
+impl From<Option<ValuePointer>> for PointerItem {
+    fn from(pointer: Option<ValuePointer>) -> Self {
+        match pointer {
+            Some(pointer) => Self::Valid(pointer),
+            None => Self::Empty,
+        }
+    }
 }

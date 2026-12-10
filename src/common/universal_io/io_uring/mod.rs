@@ -21,7 +21,7 @@ use self::error::*;
 use self::pipeline::IoUringPipeline;
 use self::pool::*;
 use self::runtime::*;
-use super::traits::{OpenExtra, UniversalReadFileOps, UniversalReadFs, UniversalWriteFileOps};
+use super::traits::{OpenExtra, UniversalReadFs, UniversalWriteFs};
 use super::*;
 use crate::common::ext::aligned_vec::ACow;
 use crate::common::generic_consts::AccessPattern;
@@ -61,7 +61,9 @@ pub struct IoUringFs;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IoUringContextConfig;
 
-impl UniversalReadFileOps for IoUringFs {
+impl UniversalReadFs for IoUringFs {
+    type File = IoUringFile;
+    type OpenExtra = IoUringOpenExtra;
     type ContextConfig = IoUringContextConfig;
 
     fn from_context(_ctx: Self::ContextConfig) -> UioResult<Self> {
@@ -75,9 +77,43 @@ impl UniversalReadFileOps for IoUringFs {
     fn exists(&self, path: &Path) -> UioResult<bool> {
         fs::exists(path).map_err(UniversalIoError::from)
     }
+
+    fn open(
+        &self,
+        path: impl AsRef<Path>,
+        options: OpenOptions,
+        extra: IoUringOpenExtra,
+    ) -> UioResult<IoUringFile> {
+        // Check that io_uring is supported on this system.
+        pool::check_io_uring_support()?;
+
+        let OpenOptions {
+            writeable,
+            need_sequential: _,
+            populate: _,
+            advice: _,
+        } = options;
+        let IoUringOpenExtra { prevent_caching } = extra;
+
+        let direct_io = prevent_caching;
+        let direct_io_flags = if direct_io { nix::libc::O_DIRECT } else { 0 };
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(writeable)
+            .create(false)
+            .custom_flags(direct_io_flags)
+            .open(path.as_ref())
+            .map_err(|err| UniversalIoError::extract_not_found(err, path.as_ref()))?;
+
+        Ok(IoUringFile {
+            file: Arc::new(file),
+            direct_io,
+        })
+    }
 }
 
-impl UniversalWriteFileOps for IoUringFs {
+impl UniversalWriteFs for IoUringFs {
     type AppendFile = IoUringFile;
 
     fn create(&self, path: &Path, expected_length: usize) -> UioResult<()> {
@@ -125,46 +161,16 @@ impl OpenExtra for IoUringOpenExtra {
     fn with_known_len(self, _known_len: u64) -> Self {
         self
     }
-}
 
-impl UniversalReadFs for IoUringFs {
-    type File = IoUringFile;
-    type OpenExtra = IoUringOpenExtra;
-
-    fn open(
-        &self,
-        path: impl AsRef<Path>,
-        options: OpenOptions,
-        extra: IoUringOpenExtra,
-    ) -> UioResult<IoUringFile> {
-        // Check that io_uring is supported on this system.
-        pool::check_io_uring_support()?;
-
-        let OpenOptions {
-            writeable,
-            need_sequential: _,
-            populate: _,
-            advice: _,
-        } = options;
-        let IoUringOpenExtra { prevent_caching } = extra;
-
-        let direct_io = prevent_caching;
-        let direct_io_flags = if direct_io { nix::libc::O_DIRECT } else { 0 };
-
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(writeable)
-            .create(false)
-            .custom_flags(direct_io_flags)
-            .open(path.as_ref())
-            .map_err(|err| UniversalIoError::extract_not_found(err, path.as_ref()))?;
-
-        Ok(IoUringFile {
-            file: Arc::new(file),
-            direct_io,
-        })
+    fn with_known_etag(self, _known_etag: Option<String>) -> Self {
+        self
     }
 }
+
+// Deliberately no `UniversalReadFsAsync`/`UniversalReadAsync` impls: io_uring
+// is not used as a read-only-segment backend, and its previous async surface
+// (a dedicated `tokio_uring` bridge thread) was a stopgap. A real async path,
+// if ever needed, belongs on the submission pool.
 
 impl UniversalRead for IoUringFile {
     type Fs = IoUringFs;
@@ -175,7 +181,7 @@ impl UniversalRead for IoUringFile {
         Self: 'a,
         U: UserData;
 
-    fn reopen(&mut self) -> UioResult<()> {
+    fn live_reload(&mut self) -> UioResult<()> {
         Ok(())
     }
 
@@ -230,6 +236,10 @@ impl UniversalRead for IoUringFile {
 
     fn populate_auto() -> bool {
         false
+    }
+
+    fn will_need(&self, _byte_ranges: impl Iterator<Item = Range<u64>>) {
+        // io_uring reads in parallel already, so no point for this hint.
     }
 
     fn clear_ram_cache(&self) -> UioResult<()> {

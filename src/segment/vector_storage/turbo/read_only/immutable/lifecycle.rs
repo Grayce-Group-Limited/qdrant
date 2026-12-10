@@ -1,15 +1,18 @@
 use std::path::Path;
 
 use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use crate::quantization::turboquant::TQBits;
 
 use super::ReadOnlyImmutableTurboVectorStorage;
 use crate::segment::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
 use crate::segment::common::operation_error::OperationResult;
-use crate::segment::types::Distance;
+use crate::segment::index::hnsw_index::HnswGraph;
+use crate::segment::types::{Distance, IoBackend};
+use crate::segment::vector_storage::graph_vectors::GraphVectors;
 use crate::segment::vector_storage::quantized::quantized_storage::QuantizedStorage;
 use crate::segment::vector_storage::turbo::shared::{self, DELETED_DIR_PATH, VECTORS_PATH};
 
-impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<S> {
+impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<QuantizedStorage<S>> {
     /// Schedule background prefetch of the files [`Self::open`] will read.
     ///
     /// Absent files are skipped rather than reported: the subsequent open is
@@ -19,12 +22,12 @@ impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<S> {
         path: &Path,
         populate: Populate,
     ) -> OperationResult<()> {
-        QuantizedStorage::<S>::preopen(fs, &path.join(VECTORS_PATH), populate)?;
+        QuantizedStorage::<S>::preopen(fs, &path.join(VECTORS_PATH), populate);
         InMemoryBitvecFlags::preopen(fs, &path.join(DELETED_DIR_PATH))?;
         Ok(())
     }
 
-    /// Open the read-only counterpart of a single-file `Turbo4` dense storage at
+    /// Open the read-only counterpart of a single-file TurboQuant dense storage at
     /// `path`, threading every file open through `fs`; reads the existing layout
     /// but creates and writes nothing.
     pub fn open(
@@ -32,14 +35,22 @@ impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<S> {
         path: &Path,
         dim: usize,
         distance: Distance,
+        bits: TQBits,
         populate: Populate,
     ) -> OperationResult<Self> {
-        let quantizer = shared::build_quantizer(dim, distance);
+        let quantizer = shared::build_quantizer(dim, distance, bits);
         let storage =
             QuantizedStorage::from_file(fs, &path.join(VECTORS_PATH), quantizer.quantized_size())?;
 
         // The read-only backend maps lazily; warm it when the load profile asks.
-        if !matches!(populate, Populate::No) {
+        let populated = match populate {
+            Populate::No => false,
+            Populate::Auto
+            | Populate::Blocking
+            | Populate::PreferBackground
+            | Populate::Partial(_) => true,
+        };
+        if populated {
             storage.populate();
         }
 
@@ -49,8 +60,38 @@ impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<S> {
             storage,
             quantizer,
             deleted,
+            cold: !populated,
             distance,
             dim,
         })
+    }
+}
+
+impl<S: UniversalRead> ReadOnlyImmutableTurboVectorStorage<GraphVectors<u8, S>> {
+    pub fn open_graph(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        graph: HnswGraph<S>,
+        dim: usize,
+        distance: Distance,
+        bits: TQBits,
+    ) -> OperationResult<Self> {
+        let quantizer = shared::build_quantizer(dim, distance, bits);
+        Ok(Self {
+            cold: graph.is_cold(),
+            storage: GraphVectors::new(graph, quantizer.quantized_size())?,
+            quantizer,
+            deleted: InMemoryBitvecFlags::open::<S>(fs, &path.join(DELETED_DIR_PATH))?,
+            distance,
+            dim,
+        })
+    }
+
+    pub fn io_backend(&self) -> Option<IoBackend> {
+        self.storage.graph().io_backend()
+    }
+
+    pub fn hnsw_graph(&self) -> HnswGraph<S> {
+        self.storage.graph().clone()
     }
 }

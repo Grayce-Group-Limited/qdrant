@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::common::storage_version::StorageVersion;
-use crate::common::universal_io::{UniversalReadFs, read_json_via};
 use atomic_refcell::AtomicRefCell;
+use crate::common::storage_version::StorageVersion;
+use crate::common::universal_io::{UniversalReadFs, UniversalReadFsAsync, read_json_via};
 
 use super::{ReadOnlySegment, ReadOnlyVectorData};
 use crate::segment::common::operation_error::{OperationError, OperationResult};
@@ -11,7 +11,9 @@ use crate::segment::index::UniversalReadExt;
 use crate::segment::index::payload_config::PayloadConfig;
 use crate::segment::index::struct_payload_index::read_only::PayloadIndexReloadDiff;
 use crate::segment::segment::{SEGMENT_STATE_FILE, SegmentVersion};
-use crate::segment::segment_constructor::{get_payload_index_path, get_vector_storage_path};
+use crate::segment::segment_constructor::{
+    get_payload_index_path, get_vector_index_path, get_vector_storage_path,
+};
 use crate::segment::types::{
     SegmentConfig, SegmentState, SegmentType, SparseVectorDataConfig, VectorDataConfig, VectorName,
     VectorNameBuf,
@@ -79,7 +81,7 @@ impl<S: UniversalReadExt + 'static> SegmentConfigReloadDiff<S> {
     }
 }
 
-impl<S: UniversalReadExt + 'static> ReadOnlySegment<S> {
+impl<S: UniversalReadExt<Fs: UniversalReadFsAsync> + 'static> ReadOnlySegment<S> {
     /// Re-read the on-disk config and compute its difference against the
     /// in-memory config, eagerly loading every new or changed component.
     ///
@@ -165,13 +167,15 @@ impl<S: UniversalReadExt + 'static> ReadOnlySegment<S> {
         new_config: &SegmentConfig,
     ) -> OperationResult<ReadOnlyVectorData<S>> {
         let path = get_vector_storage_path(&self.segment_path, name);
+        let index_path = get_vector_index_path(&self.segment_path, name);
         // A config reload follows the new config alone: the request-specific
         // load profile of the original open (if any) does not outlive it.
-        let storage = VectorStorageReadEnum::open(fs, config, &path, None)?.ok_or_else(|| {
-            OperationError::service_error(format!(
-                "Read-only dense vector storage '{name}' was not found, or is corrupted.",
-            ))
-        })?;
+        let storage = VectorStorageReadEnum::open(fs, config, &path, &index_path, None)?
+            .ok_or_else(|| {
+                OperationError::service_error(format!(
+                    "Read-only dense vector storage '{name}' was not found, or is corrupted.",
+                ))
+            })?;
         let storage = Arc::new(AtomicRefCell::new(storage));
         ReadOnlyVectorData::open_dense(
             fs,
@@ -248,6 +252,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlySegment<S> {
             payload_index,
             payload_storage: _,
             pending_reload: _,
+            reload_fs: _,
             segment_type,
             segment_config,
         } = self;

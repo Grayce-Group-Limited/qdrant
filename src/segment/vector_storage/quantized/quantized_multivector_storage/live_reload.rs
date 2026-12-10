@@ -1,24 +1,28 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use super::MultivectorOffsetsStorageChunkedRead;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::field_index::LiveReload;
 
 impl<S: UniversalRead> LiveReload for MultivectorOffsetsStorageChunkedRead<S> {
-    type Fs = <S as UniversalRead>::Fs;
+    type File = S;
+
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        self.data.live_preload(fs)
+    }
 
     /// Pick up offsets a writer appended to the chunked backing.
-    fn live_reload(
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &Self::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
-        self.data
-            .live_reload(fs, deleted_points, new_points, hw_counter)
+        self.data.live_reload(fs, deleted_points, new_points)
     }
 }

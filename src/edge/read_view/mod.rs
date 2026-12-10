@@ -1,17 +1,23 @@
 mod handle;
 mod ops;
 mod shard_read;
+#[cfg(feature = "serverless")]
+mod shard_read_with_cancellation;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::common::ambient;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 
 pub use self::handle::ReadSegmentHandle;
 pub use self::ops::{Group, SearchMatrixResponse, ShardInfo};
 pub use self::shard_read::EdgeShardRead;
 pub(crate) use self::shard_read::ReadViewProvider;
+#[cfg(feature = "serverless")]
+pub use self::shard_read_with_cancellation::EdgeShardReadWithCancellation;
 use crate::edge::EdgeConfig;
 
 /// A consistent read snapshot of an edge shard: owned segment handles (collected in retrieval order,
@@ -27,6 +33,8 @@ pub struct EdgeReadView<H: ReadSegmentHandle> {
     pub(crate) config: Arc<EdgeConfig>,
     /// Shard search thread pool, used to run per-segment reads in parallel.
     pub(crate) pool: Arc<ThreadPool>,
+    /// Shared by every stage and segment of this read. Never reset or set by the read itself.
+    pub(crate) is_stopped: Arc<AtomicBool>,
 }
 
 impl<H: ReadSegmentHandle> EdgeReadView<H> {
@@ -35,7 +43,13 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             segments,
             config,
             pool,
+            is_stopped: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn check_stopped(&self) -> OperationResult<()> {
+        check_process_stopped(&self.is_stopped)?;
+        Ok(())
     }
 
     /// Owned read handles for the retrieval / version-dedup path.
@@ -59,13 +73,29 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         F: Fn(&H) -> OperationResult<R> + Send + Sync,
         R: Send,
     {
-        self.pool
-            .install(|| self.segments.par_iter().map(f).collect())
+        self.check_stopped()?;
+        let result = ambient::parallel(|handoff| {
+            let checked = |segment: &H| {
+                self.check_stopped()?;
+                let _scope = handoff.enter_guard();
+                let result = f(segment);
+                self.check_stopped()?;
+                result
+            };
+            if self.pool.current_num_threads() <= 1 {
+                self.segments.iter().map(checked).collect()
+            } else {
+                self.pool
+                    .install(|| self.segments.par_iter().map(checked).collect())
+            }
+        });
+        self.check_stopped()?;
+        result
     }
 }
 
 /// Build a shard's per-segment thread pool with `num_threads` worker threads, its threads named
-/// `{thread_name_prefix}-{idx}`. Shards build one at open and keep it for their lifetime, so
+/// `{thread_name_prefix}-{idx}`. Shards build their pools at open and keep them for their lifetime, so
 /// per-segment work doesn't spawn fresh threads per operation.
 ///
 /// `num_threads` is the already-resolved thread count (see [`EdgeConfig::search_thread_count`]);

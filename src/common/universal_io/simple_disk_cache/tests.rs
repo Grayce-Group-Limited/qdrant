@@ -15,8 +15,8 @@ use crate::common::mmap::AdviceSetting;
 use crate::common::universal_io::cached_fs::FileInfo;
 use crate::common::universal_io::{
     CachedFs, CachedReadFs, MmapFile, OpenOptions, Populate, ReadPipeline, ReadRange,
-    UniversalAppend, UniversalFlush, UniversalIoError, UniversalRead, UniversalReadFileOps,
-    UniversalReadFs, UniversalWrite, UniversalWriteFileOps,
+    UniversalAppend, UniversalFlush, UniversalIoError, UniversalRead, UniversalReadFs,
+    UniversalWrite, UniversalWriteFs,
 };
 
 // The disk cache is strictly read-only: mutating it must stay a
@@ -27,7 +27,7 @@ use crate::common::universal_io::{
 static_assertions::assert_not_impl_any!(
     DiskCache<MmapFile>: UniversalAppend, UniversalFlush, UniversalWrite
 );
-static_assertions::assert_not_impl_any!(DiskCacheFs<MmapFile>: UniversalWriteFileOps);
+static_assertions::assert_not_impl_any!(DiskCacheFs<MmapFile>: UniversalWriteFs);
 
 fn make_test_data(n_bytes: usize) -> Vec<u8> {
     (0..n_bytes).map(|i| (i % 251) as u8).collect()
@@ -71,7 +71,7 @@ impl Scenario {
     fn fs<R>(&self) -> DiskCacheFs<R>
     where
         R: DiskCacheRemote,
-        <R::Fs as UniversalReadFileOps>::ContextConfig: Default,
+        <R::Fs as UniversalReadFs>::ContextConfig: Default,
     {
         DiskCacheFs::<R>::from_context(DiskCacheFsContext {
             config: self.config.clone(),
@@ -83,7 +83,7 @@ impl Scenario {
     fn open<R>(&self, prefill: bool) -> DiskCache<R>
     where
         R: DiskCacheRemote,
-        <R::Fs as UniversalReadFileOps>::ContextConfig: Default,
+        <R::Fs as UniversalReadFs>::ContextConfig: Default,
     {
         let populate = if prefill {
             Populate::PreferBackground
@@ -110,7 +110,7 @@ impl Scenario {
     fn open_partial<R>(&self, range: std::ops::Range<u64>) -> DiskCache<R>
     where
         R: DiskCacheRemote,
-        <R::Fs as UniversalReadFileOps>::ContextConfig: Default,
+        <R::Fs as UniversalReadFs>::ContextConfig: Default,
     {
         let fs = DiskCacheFs::<R>::from_context(DiskCacheFsContext {
             config: self.config.clone(),
@@ -135,13 +135,13 @@ impl Scenario {
         &self.data[range.start as usize..range.end as usize]
     }
 
-    /// A `get_file_info` for `schedule_reopen`, backed by a `CachedFs`
+    /// A `get_file_info` for `live_preload`, backed by a `CachedFs`
     /// listing snapshot taken now — the schedule-phase view of the remote.
     /// Take a fresh one after growing the remote, as a refresh pass would.
     fn snapshot_file_info<R>(&self) -> impl Fn(&Path) -> Option<FileInfo>
     where
         R: DiskCacheRemote,
-        <R::Fs as UniversalReadFileOps>::ContextConfig: Default,
+        <R::Fs as UniversalReadFs>::ContextConfig: Default,
     {
         let mut cached_fs = CachedFs::new(self.fs::<R>(), &self.remote_path).unwrap();
         cached_fs.cache_file_info().unwrap();
@@ -181,7 +181,6 @@ fn drain_pipeline<R: DiskCacheRemote>(
     tests_mod       R               cfg_predicate               _PREFILL;
     [tests_prefill] [MmapFile]      [cfg(all())]                [true];
     [tests_mmap]    [MmapFile]      [cfg(all())]                [false];
-    [tests_uring]   [IoUringFile]   [cfg(target_os = "linux")]  [false];
 )]
 #[cfg_predicate]
 #[cfg(test)]
@@ -366,7 +365,7 @@ mod tests_mod {
             )
         };
 
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
 
         let local = if PREFILL {
             // in case of Populate::PreferBackground, we need to await for
@@ -408,7 +407,7 @@ mod tests_mod {
             crate::common::universal_io::UniversalIoError::OutOfBounds { .. },
         );
 
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
 
         let bytes = cache
             .read::<_, u8>(ReadRange::new(original_len, BLOCK_SIZE as u64), Sequential)
@@ -434,7 +433,7 @@ mod tests_mod {
         // Grow remote past the old tail block boundary.
         let new_data = scn.grow_remote(BLOCK_SIZE);
 
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
 
         // Read covers both the originally-partial range [BLOCK_SIZE..old_len)
         // and the newly-grown tail [old_len..BLOCK_SIZE*2). Without the
@@ -460,9 +459,7 @@ mod tests_mod {
         let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
 
         let new_data = scn.grow_remote(BLOCK_SIZE);
-        cache
-            .schedule_reopen(scn.snapshot_file_info::<R>())
-            .unwrap();
+        let _ = cache.live_preload(scn.snapshot_file_info::<R>());
 
         // Nothing changed yet: same length, and the appended region is still
         // out of bounds.
@@ -472,7 +469,7 @@ mod tests_mod {
             .unwrap_err();
         assert_matches!(err, UniversalIoError::OutOfBounds { .. });
 
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
 
         assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
         // A populated cache staged the tail fetch, so the appended block is
@@ -493,6 +490,26 @@ mod tests_mod {
         assert_eq!(&*bytes, &new_data[original_len as usize..]);
     }
 
+    /// Staging from within an executor (as the edge live reload drives it)
+    /// must not enter a nested one.
+    #[test]
+    fn live_preload_within_executor() {
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
+        let mut cache = scn.open::<R>(PREFILL);
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+        futures::executor::block_on(async {
+            let staged = cache.live_preload(scn.snapshot_file_info::<R>()).unwrap();
+            staged.await.unwrap();
+        });
+        cache.live_reload().unwrap();
+
+        assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
+        let bytes = cache.read_whole::<u8>().unwrap();
+        assert_eq!(&*bytes, &new_data[..]);
+    }
+
     /// Staging against a cold cache materializes the mirror at the known
     /// length, and applying it changes nothing.
     #[test]
@@ -501,16 +518,14 @@ mod tests_mod {
         let mut cache = scn.open::<R>(PREFILL);
         assert!(!cache.is_ready());
 
-        cache
-            .schedule_reopen(scn.snapshot_file_info::<R>())
-            .unwrap();
+        let _ = cache.live_preload(scn.snapshot_file_info::<R>());
 
         assert!(cache.is_ready());
         assert_eq!(cache.len::<u8>().unwrap(), scn.data.len() as u64);
 
         // A later reopen (nothing staged — the length didn't grow) must
         // leave the mirror alone.
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
         assert_eq!(cache.len::<u8>().unwrap(), scn.data.len() as u64);
 
         let bytes = cache.read_whole::<u8>().unwrap();
@@ -533,10 +548,8 @@ mod tests_mod {
             )
         };
 
-        cache
-            .schedule_reopen(scn.snapshot_file_info::<R>())
-            .unwrap();
-        cache.reopen().unwrap();
+        let _ = cache.live_preload(scn.snapshot_file_info::<R>());
+        cache.live_reload().unwrap();
 
         let local = cache.state().unwrap().local;
         assert_eq!(local.mmap().len::<u8>().unwrap(), len_before);
@@ -553,15 +566,11 @@ mod tests_mod {
         let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
 
         scn.grow_remote(BLOCK_SIZE);
-        cache
-            .schedule_reopen(scn.snapshot_file_info::<R>())
-            .unwrap();
+        let _ = cache.live_preload(scn.snapshot_file_info::<R>());
         let new_data = scn.grow_remote(BLOCK_SIZE);
-        cache
-            .schedule_reopen(scn.snapshot_file_info::<R>())
-            .unwrap();
+        let _ = cache.live_preload(scn.snapshot_file_info::<R>());
 
-        cache.reopen().unwrap();
+        cache.live_reload().unwrap();
 
         assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
         let bytes = cache.read_whole::<u8>().unwrap();
@@ -579,26 +588,94 @@ mod tests_mod {
 
         let new_data = scn.grow_remote(BLOCK_SIZE);
         let get_file_info = scn.snapshot_file_info::<R>();
-        cache.schedule_reopen(&get_file_info).unwrap();
-        cache.schedule_reopen(&get_file_info).unwrap();
 
-        cache.reopen().unwrap();
+        let _ = cache.live_preload(&get_file_info);
+        let _ = cache.live_preload(&get_file_info);
+
+        cache.live_reload().unwrap();
 
         assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
         let bytes = cache.read_whole::<u8>().unwrap();
         assert_eq!(&*bytes, &new_data[..]);
     }
 
-    /// Scheduling against a snapshot that does not cover the file fails with
-    /// `NotFound` — the file resolves its own remote path, so there is no
-    /// path argument to mispair.
+    /// When no file info is provided (e.g. file is missing from snapshot),
+    /// live_preload falls back to checking/reading from the remote:
+    /// - when not populating: len() call to resize local mmap
+    /// - when populating: unbounded read for the new tail of the file
     #[test]
-    fn reopen_schedule_missing_from_snapshot_errors() {
-        let scn = Scenario::new(BLOCK_SIZE);
+    fn live_preload_without_file_info_falls_back() {
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
         let mut cache = scn.open::<R>(PREFILL);
 
-        let err = cache.schedule_reopen(|_| None).unwrap_err();
-        assert_matches!(err, UniversalIoError::NotFound { .. });
+        let original_len = scn.data.len() as u64;
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+
+        let staged = cache.live_preload(|_| None).unwrap();
+        futures::executor::block_on(staged).unwrap();
+
+        // Before live_reload, local file is not resized yet
+        assert_eq!(cache.len::<u8>().unwrap(), original_len);
+
+        cache.live_reload().unwrap();
+
+        assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
+        let bytes = cache.read_whole::<u8>().unwrap();
+        assert_eq!(&*bytes, &new_data[..]);
+    }
+
+    #[test]
+    fn live_preload_without_file_info_twice() {
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
+        let mut cache = scn.open::<R>(PREFILL);
+
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+
+        let staged1 = cache.live_preload(|_| None).unwrap();
+        let staged2 = cache.live_preload(|_| None).unwrap();
+        futures::executor::block_on(async {
+            staged1.await.unwrap();
+            staged2.await.unwrap();
+        });
+        cache.live_reload().unwrap();
+
+        assert_eq!(cache.len::<u8>().unwrap(), new_data.len() as u64);
+        let bytes = cache.read_whole::<u8>().unwrap();
+        assert_eq!(&*bytes, &new_data[..]);
+    }
+
+    /// A staged tail fetch that fails resolves to its error, and staging
+    /// again fetches anew instead of handing back the failed fetch.
+    #[test]
+    fn live_preload_reports_failed_fetch_and_restages() {
+        if !PREFILL {
+            // A lazy cache stages a resize, not a fetch.
+            return;
+        }
+        let mut scn = Scenario::new(BLOCK_SIZE * 2);
+        let mut cache = scn.open::<R>(PREFILL);
+        let _ = cache.read::<_, u8>(ReadRange::one(0), Sequential).unwrap();
+
+        // The listing claims a block the remote does not have yet.
+        let claimed_len = (scn.data.len() + BLOCK_SIZE) as u64;
+        let claimed = |_: &Path| {
+            Some(FileInfo {
+                size: claimed_len,
+                last_modified: None,
+                etag: None,
+            })
+        };
+        let staged = cache.live_preload(claimed).unwrap();
+        futures::executor::block_on(staged).unwrap_err();
+
+        let new_data = scn.grow_remote(BLOCK_SIZE);
+        let staged = cache.live_preload(claimed).unwrap();
+        futures::executor::block_on(staged).unwrap();
+        cache.live_reload().unwrap();
+
+        assert_eq!(&*cache.read_whole::<u8>().unwrap(), &new_data[..]);
     }
 
     /// `Populate::Partial` prefetches only the requested (block-aligned) range;
@@ -613,6 +690,10 @@ mod tests_mod {
         // The mirror is materialized lazily; nothing exists before the first read.
         let expected_local = file.local_path.clone();
         assert!(!expected_local.exists());
+        assert!(!file.is_ready());
+
+        // A read hint must not force initialization either.
+        file.will_need(std::iter::once(0..16));
         assert!(!file.is_ready());
 
         // A read within the prefetched range is served from the local mirror.
@@ -632,8 +713,13 @@ mod tests_mod {
             assert!(!local.fetched.lock().contains(3));
         }
 
-        // A read outside the prefetched range faults its block in on demand.
+        // Hints on cached, uncached and past-EOF ranges: only block 0 is advised.
         let start = (BLOCK_SIZE * 2) as u64;
+        let len = scn.data.len() as u64;
+        file.will_need([0..16, start..start + 30, len..len + 16].into_iter());
+        assert!(!file.state().unwrap().local.fetched.lock().contains(2));
+
+        // A read outside the prefetched range faults its block in on demand.
         let bytes = file
             .read::<_, u8>(ReadRange::new(start, 30), Sequential)
             .unwrap();
@@ -827,6 +913,294 @@ mod tests_mod {
         assert_eq!(results[&1], &scn.data[40..60]);
     }
 
+    /// Multiple pipelines on different threads reading the same remote blocks
+    /// piggyback on a single remote fetch.
+    #[test]
+    fn cross_pipeline_reads_share_one_fetch() {
+        let scn = Scenario::new(BLOCK_SIZE * 3 + 100);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_clone = file.clone();
+        let expected_1 = scn.data[10..50].to_vec();
+        let expected_2 = scn.data[20..40].to_vec();
+
+        let (t1_ready_tx, t1_ready_rx) = std::sync::mpsc::channel();
+        let (t2_scheduled_tx, t2_scheduled_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 1);
+
+            t1_ready_tx.send(()).unwrap();
+            t2_scheduled_rx.recv().unwrap();
+
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&1], expected_1);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_ready_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline
+                .schedule::<Random>(2, &file_clone, 20..40, 1)
+                .unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 0);
+
+            t2_scheduled_tx.send(()).unwrap();
+
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&2], expected_2);
+        });
+
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    /// A piggybacked pipeline calling wait() before the leader completes
+    /// blocks until the leader commits the remote fetch.
+    #[test]
+    fn cross_pipeline_wait_before_leader_completes() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_clone = file.clone();
+        let expected_1 = scn.data[10..50].to_vec();
+        let expected_2 = scn.data[20..40].to_vec();
+
+        let (t1_scheduled_tx, t1_scheduled_rx) = std::sync::mpsc::channel();
+        let (t2_waiting_tx, t2_waiting_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 1);
+
+            t1_scheduled_tx.send(()).unwrap();
+            t2_waiting_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&1], expected_1);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_scheduled_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline
+                .schedule::<Random>(2, &file_clone, 20..40, 1)
+                .unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 0);
+
+            t2_waiting_tx.send(()).unwrap();
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&2], expected_2);
+        });
+
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    /// When the leader pipeline drops without completing, the waiting follower is
+    /// promoted to leader, retries the fetch, and succeeds.
+    #[test]
+    fn cross_pipeline_leader_abandons_follower_promotes_and_succeeds() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_clone = file.clone();
+        let expected_2 = scn.data[20..40].to_vec();
+
+        let (t1_scheduled_tx, t1_scheduled_rx) = std::sync::mpsc::channel();
+        let (t2_waiting_tx, t2_waiting_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 1);
+
+            t1_scheduled_tx.send(()).unwrap();
+            t2_waiting_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(pipeline);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_scheduled_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline
+                .schedule::<Random>(2, &file_clone, 20..40, 1)
+                .unwrap();
+            assert_eq!(pipeline.in_flight_fetches(), 0);
+
+            t2_waiting_tx.send(()).unwrap();
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&2], expected_2);
+        });
+
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    /// When leader drops and first promoted follower also drops, the succession
+    /// chain continues to the next waiting follower.
+    #[test]
+    fn cross_pipeline_multi_follower_chain_succession() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_2 = file.clone();
+        let file_3 = file.clone();
+        let expected_3 = scn.data[30..45].to_vec();
+
+        let (t1_sched_tx, t1_sched_rx) = std::sync::mpsc::channel();
+        let (t1_to_t3_tx, t1_to_t3_rx) = std::sync::mpsc::channel();
+        let (t2_wait_tx, t2_wait_rx) = std::sync::mpsc::channel();
+        let (t3_wait_tx, t3_wait_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            t1_sched_tx.send(()).unwrap();
+            t1_to_t3_tx.send(()).unwrap();
+            t2_wait_rx.recv().unwrap();
+            t3_wait_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(pipeline);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_sched_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(2, &file_2, 20..40, 1).unwrap();
+            t2_wait_tx.send(()).unwrap();
+
+            // Enters wait, gets promoted when handle1 drops, but drops pipeline without completing
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = pipeline.wait();
+            }));
+        });
+
+        let handle3 = std::thread::spawn(move || {
+            t1_to_t3_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(3, &file_3, 30..45, 1).unwrap();
+            t3_wait_tx.send(()).unwrap();
+
+            let results = drain_pipeline(&mut pipeline);
+            assert_eq!(results[&3], expected_3);
+        });
+
+        handle1.join().unwrap();
+        let _ = handle2.join();
+        handle3.join().unwrap();
+    }
+
+    /// When the leader drops before the follower enters wait(), the follower
+    /// detects abandonment upon calling wait(), promotes itself, and succeeds.
+    #[test]
+    fn follower_calls_wait_after_leader_dropped_promotes_and_succeeds() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_clone = file.clone();
+        let expected_2 = scn.data[20..40].to_vec();
+
+        let (t1_sched_tx, t1_sched_rx) = std::sync::mpsc::channel();
+        let (t2_sched_tx, t2_sched_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline1 = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline1.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            assert_eq!(pipeline1.in_flight_fetches(), 1);
+            t1_sched_tx.send(()).unwrap();
+            t2_sched_rx.recv().unwrap();
+            // Leader drops BEFORE follower enters wait()!
+            drop(pipeline1);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_sched_rx.recv().unwrap();
+            let mut pipeline2 = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline2
+                .schedule::<Random>(2, &file_clone, 20..40, 1)
+                .unwrap();
+            assert_eq!(pipeline2.in_flight_fetches(), 0);
+            t2_sched_tx.send(()).unwrap();
+
+            // Give thread 1 time to drop
+            std::thread::sleep(std::time::Duration::from_millis(20));
+
+            // Follower calls wait() after abandonment: it should self-promote and succeed!
+            let results = drain_pipeline(&mut pipeline2);
+            assert_eq!(results[&2], expected_2);
+        });
+
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    /// When a leader hangs or is too slow, piggybacking followers time out
+    /// and fetch the requested blocks independently without waiting indefinitely.
+    #[test]
+    fn follower_times_out_and_fetches_independently_when_leader_hangs() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = Arc::new(scn.open::<R>(false));
+        let file_clone = file.clone();
+        let expected_2 = scn.data[20..40].to_vec();
+
+        let (t1_sched_tx, t1_sched_rx) = std::sync::mpsc::channel();
+        let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel();
+
+        let handle1 = std::thread::spawn(move || {
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+            t1_sched_tx.send(()).unwrap();
+
+            // Keep pipeline alive without driving it
+            t2_done_rx.recv().unwrap();
+            drop(pipeline);
+        });
+
+        let handle2 = std::thread::spawn(move || {
+            t1_sched_rx.recv().unwrap();
+            let mut pipeline = DiskCachePipeline::<R, u32>::new().unwrap();
+            pipeline
+                .schedule::<Random>(2, &file_clone, 20..40, 1)
+                .unwrap();
+
+            // Follower enters wait(), times out waiting for handle1 (100ms in test),
+            // and completes independently!
+            let start = std::time::Instant::now();
+            let results = drain_pipeline(&mut pipeline);
+            let elapsed = start.elapsed();
+
+            assert_eq!(results[&2], expected_2);
+            assert!(elapsed >= std::time::Duration::from_millis(90));
+            t2_done_tx.send(()).unwrap();
+        });
+
+        handle1.join().unwrap();
+        handle2.join().unwrap();
+    }
+
+    /// When two distinct pipelines run on the same thread (e.g. nested calls),
+    /// the second pipeline does not piggyback to prevent same-thread deadlock.
+    #[test]
+    fn nested_pipelines_on_same_thread_do_not_deadlock() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = scn.open::<R>(false);
+
+        let mut outer = DiskCachePipeline::<R, u32>::new().unwrap();
+        outer.schedule::<Random>(1, &file, 10..50, 1).unwrap();
+        assert_eq!(outer.in_flight_fetches(), 1);
+
+        let mut inner = DiskCachePipeline::<R, u32>::new().unwrap();
+        inner.schedule::<Random>(2, &file, 20..40, 1).unwrap();
+        assert_eq!(inner.in_flight_fetches(), 1);
+
+        let inner_res = drain_pipeline(&mut inner);
+        assert_eq!(inner_res[&2], &scn.data[20..40]);
+
+        let outer_res = drain_pipeline(&mut outer);
+        assert_eq!(outer_res[&1], &scn.data[10..50]);
+    }
+
     /// End-to-end `read_batch` with many reads clustered in shared blocks:
     /// every read resolves with its own user data and correct bytes.
     #[test]
@@ -879,6 +1253,350 @@ mod tests_mod {
         assert_matches!(
             err,
             crate::common::universal_io::UniversalIoError::Uninitialized { .. },
+        );
+    }
+}
+
+/// `read_bytes_async` against a remote whose sync read surface always errors:
+/// proves cache misses are fetched via the remote's `read_bytes_async`, never
+/// its (pipelined) sync reads.
+#[cfg(test)]
+mod tests_async {
+    use std::marker::PhantomData;
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::common::ext::aligned_vec::ACow;
+    use crate::common::generic_consts::AccessPattern;
+    use crate::common::universal_io::traits::read_from_via_read_bytes;
+    use crate::common::universal_io::{
+        ChunkSink, ListedFile, MmapFs, UioResult, UniversalKind, UniversalReadAsync,
+        UniversalReadFsAsync, UserData,
+    };
+
+    fn sync_read_error() -> UniversalIoError {
+        UniversalIoError::Io(std::io::Error::other("sync read on async-only remote"))
+    }
+
+    /// Mmap-backed remote that serves reads only through `read_bytes_async`,
+    /// counting them; every sync read path errors.
+    #[derive(Debug)]
+    struct AsyncOnlyRemote {
+        inner: MmapFile,
+        async_reads: AtomicUsize,
+    }
+
+    struct AsyncOnlyPipeline<'file, U>(PhantomData<fn(&'file AsyncOnlyRemote, U)>);
+
+    impl<'file, U: UserData> ReadPipeline<'file, U> for AsyncOnlyPipeline<'file, U> {
+        type File = AsyncOnlyRemote;
+
+        fn new() -> UioResult<Self> {
+            Ok(Self(PhantomData))
+        }
+
+        fn can_schedule(&mut self) -> bool {
+            true
+        }
+
+        fn schedule<P: AccessPattern>(
+            &mut self,
+            _user_data: U,
+            _file: &'file AsyncOnlyRemote,
+            _range: Range<u64>,
+            _align: usize,
+        ) -> UioResult<()> {
+            Err(sync_read_error())
+        }
+
+        fn schedule_whole(
+            &mut self,
+            _user_data: U,
+            _file: &'file AsyncOnlyRemote,
+            _from: u64,
+        ) -> UioResult<()> {
+            Err(sync_read_error())
+        }
+
+        fn wait(&mut self) -> UioResult<Option<(U, ACow<'file>)>> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct AsyncOnlyFs(MmapFs);
+
+    impl UniversalReadFs for AsyncOnlyFs {
+        type File = AsyncOnlyRemote;
+        type OpenExtra = ();
+        type ContextConfig = ();
+
+        fn from_context(ctx: ()) -> UioResult<Self> {
+            Ok(Self(MmapFs::from_context(ctx)?))
+        }
+
+        fn list_files(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
+            self.0.list_files(prefix_path)
+        }
+
+        fn exists(&self, path: &Path) -> UioResult<bool> {
+            self.0.exists(path)
+        }
+
+        fn open(
+            &self,
+            path: impl AsRef<Path>,
+            options: OpenOptions,
+            extra: (),
+        ) -> UioResult<AsyncOnlyRemote> {
+            Ok(AsyncOnlyRemote {
+                inner: self.0.open(path, options, extra)?,
+                async_reads: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl UniversalReadFsAsync for AsyncOnlyFs {
+        async fn open_async(
+            &self,
+            path: PathBuf,
+            options: OpenOptions,
+            extra: Self::OpenExtra,
+        ) -> UioResult<Self::File> {
+            Ok(AsyncOnlyRemote {
+                inner: self.0.open_async(path, options, extra).await?,
+                async_reads: AtomicUsize::new(0),
+            })
+        }
+
+        async fn list_files_async(&self, prefix_path: &Path) -> UioResult<Vec<ListedFile>> {
+            self.0.list_files_async(prefix_path).await
+        }
+
+        async fn select_files_async<P: AsRef<Path> + Send + Sync>(
+            &self,
+            paths: &[P],
+        ) -> UioResult<Vec<ListedFile>> {
+            self.0.select_files_async(paths).await
+        }
+    }
+
+    impl UniversalRead for AsyncOnlyRemote {
+        type Fs = AsyncOnlyFs;
+
+        type ReadPipeline<'a, U>
+            = AsyncOnlyPipeline<'a, U>
+        where
+            Self: 'a,
+            U: UserData;
+
+        fn live_reload(&mut self) -> UioResult<()> {
+            self.inner.live_reload()
+        }
+
+        fn read_bytes<P: AccessPattern>(
+            &self,
+            _range: Range<u64>,
+            _access_pattern: P,
+            _align: usize,
+        ) -> UioResult<ACow<'_>> {
+            Err(sync_read_error())
+        }
+
+        fn len<T>(&self) -> UioResult<u64> {
+            self.inner.len::<T>()
+        }
+
+        fn populate(&self) -> UioResult<()> {
+            Ok(())
+        }
+
+        fn populate_auto() -> bool {
+            false
+        }
+
+        fn will_need(&self, _byte_ranges: impl Iterator<Item = Range<u64>>) {}
+
+        fn clear_ram_cache(&self) -> UioResult<()> {
+            Ok(())
+        }
+
+        fn kind() -> UniversalKind {
+            UniversalKind::Mmap
+        }
+    }
+
+    impl UniversalReadAsync for AsyncOnlyRemote {
+        async fn read_bytes_async<P: AccessPattern>(
+            &self,
+            range: Range<u64>,
+            access_pattern: P,
+            align: usize,
+        ) -> UioResult<ACow<'_>> {
+            // Suspend once so concurrent reads interleave like a real async remote.
+            tokio::task::yield_now().await;
+            self.async_reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_bytes(range, access_pattern, align)
+        }
+
+        fn read_from_into_async<W, I>(
+            &self,
+            from: u64,
+            init: I,
+        ) -> impl Future<Output = UioResult<W>> + Send
+        where
+            I: FnOnce(u64) -> UioResult<W> + Send + 'static,
+            W: ChunkSink + Send + 'static,
+        {
+            read_from_via_read_bytes(self, from, init)
+        }
+    }
+
+    /// A cache miss must fetch through the remote's async read and commit the
+    /// covering blocks to the local mirror.
+    #[tokio::test]
+    async fn miss_fetches_via_remote_async_read() {
+        let scn = Scenario::new(BLOCK_SIZE * 3 + 100);
+        let file = scn.open::<AsyncOnlyRemote>(false);
+
+        let range = 10u64..30;
+        let bytes = file
+            .read_bytes_async(range.clone(), Random, 1)
+            .await
+            .unwrap();
+        assert_eq!(&*bytes, scn.slice(&range));
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 1);
+        assert!(state.local.contains(0..1));
+    }
+
+    /// Blocks committed by an earlier fetch serve later async reads locally,
+    /// without touching the remote again.
+    #[tokio::test]
+    async fn cached_blocks_skip_remote() {
+        let scn = Scenario::new(BLOCK_SIZE * 2);
+        let file = scn.open::<AsyncOnlyRemote>(false);
+
+        let first = 10u64..30;
+        let bytes = file
+            .read_bytes_async(first.clone(), Random, 1)
+            .await
+            .unwrap();
+        assert_eq!(&*bytes, scn.slice(&first));
+
+        // Different range, same block: no second fetch.
+        let second = 100u64..200;
+        let bytes = file
+            .read_bytes_async(second.clone(), Random, 1)
+            .await
+            .unwrap();
+        assert_eq!(&*bytes, scn.slice(&second));
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 1);
+    }
+
+    /// A read spanning a block boundary into the EOF-clamped partial tail
+    /// block resolves in one fetch covering all its blocks.
+    #[tokio::test]
+    async fn spanning_read_commits_all_blocks() {
+        let scn = Scenario::new(BLOCK_SIZE * 3 + 100);
+        let file = scn.open::<AsyncOnlyRemote>(false);
+        let eof = scn.data.len() as u64;
+
+        let range = (BLOCK_SIZE * 3 - 50) as u64..eof;
+        let bytes = file
+            .read_bytes_async(range.clone(), Sequential, 1)
+            .await
+            .unwrap();
+        assert_eq!(&*bytes, scn.slice(&range));
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 1);
+        assert!(state.local.contains(2..4));
+    }
+
+    /// Parity with the sync path for the no-fetch branches: empty reads
+    /// resolve to an empty slice, out-of-bounds reads error.
+    #[tokio::test]
+    async fn empty_and_out_of_bounds_need_no_fetch() {
+        let scn = Scenario::new(1024);
+        let file = scn.open::<AsyncOnlyRemote>(false);
+
+        let bytes = file.read_bytes_async(5..5, Sequential, 1).await.unwrap();
+        assert!(bytes.is_empty());
+
+        let err = file
+            .read_bytes_async(1000..1100, Sequential, 1)
+            .await
+            .unwrap_err();
+        assert_matches!(err, UniversalIoError::OutOfBounds { .. });
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 0);
+    }
+
+    /// A populating async open mirrors every byte, including the partial tail block, and
+    /// serves later reads locally.
+    #[tokio::test]
+    async fn populating_open_mirrors_whole_file() {
+        let scn = Scenario::new(BLOCK_SIZE * 5 + 100);
+        let file = scn
+            .fs::<AsyncOnlyRemote>()
+            .open_async(
+                scn.remote_path.clone(),
+                OpenOptions {
+                    writeable: false,
+                    need_sequential: false,
+                    populate: Populate::PreferBackground,
+                    advice: AdviceSetting::Global,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 1);
+        assert!(state.local.contains(0..6));
+
+        let eof = scn.data.len() as u64;
+        let bytes = file.read_bytes_async(0..eof, Sequential, 1).await.unwrap();
+        assert_eq!(&*bytes, &scn.data[..]);
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 1);
+    }
+
+    /// A zero-length object has nothing to populate: a populating async open
+    /// must succeed without issuing a remote read, because a bounded `0..0`
+    /// range is rejected by real backends rather than answered with an empty
+    /// body (see `AsyncRead::read_range`).
+    #[tokio::test]
+    async fn empty_object_populating_open_issues_no_fetch() {
+        let scn = Scenario::new(0);
+        let file = scn
+            .fs::<AsyncOnlyRemote>()
+            .open_async(
+                scn.remote_path.clone(),
+                OpenOptions {
+                    writeable: false,
+                    need_sequential: false,
+                    populate: Populate::PreferBackground,
+                    advice: AdviceSetting::Global,
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let state = file.state().unwrap();
+        assert_eq!(state.remote.async_reads.load(Ordering::Relaxed), 0);
+        assert!(
+            file.read_bytes_async(0..0, Sequential, 1)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

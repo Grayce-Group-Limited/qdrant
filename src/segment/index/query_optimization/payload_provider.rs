@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::types::PointOffsetType;
 use atomic_refcell::AtomicRefCell;
+use crate::common::types::PointOffsetType;
 
 use crate::segment::payload_storage::PayloadStorageRead;
 use crate::segment::types::OwnedPayloadRef;
@@ -27,12 +26,7 @@ impl<P: PayloadStorageRead> PayloadProvider<P> {
         Self { payload_storage }
     }
 
-    pub fn with_payload<F, G>(
-        &self,
-        point_id: PointOffsetType,
-        callback: F,
-        hw_counter: &HardwareCounterCell,
-    ) -> G
+    pub fn with_payload<F, G>(&self, point_id: PointOffsetType, callback: F) -> G
     where
         F: FnOnce(OwnedPayloadRef) -> G,
     {
@@ -47,7 +41,7 @@ impl<P: PayloadStorageRead> PayloadProvider<P> {
         // would be to rewrite condition checking to support error reporting,
         // which would require pervasive changes.
         let payload = guard
-            .payload_ref(point_id, hw_counter)
+            .payload_ref(point_id)
             .unwrap_or_else(|err| panic!("Payload storage is corrupted: {err}"));
         callback(payload)
     }

@@ -1,21 +1,15 @@
-#[cfg(target_os = "linux")]
-use crate::common::universal_io::IoUringFile;
 #[cfg(test)]
 use crate::common::universal_io::ReadOnly;
 use crate::common::universal_io::{DiskCache, DiskCacheRemote, MmapFile, UniversalRead};
 
 use crate::segment::index::condition_checker::ConditionCheckerEnum;
 use crate::segment::index::field_index::bool_index::{BoolConditionChecker, ReadOnlyBoolIndex};
-use crate::segment::index::field_index::full_text_index::{
-    FullTextConditionChecker, ReadOnlyFullTextIndex,
-};
+use crate::segment::index::field_index::full_text_index::{FullTextConditionChecker, ReadOnlyFullTextIndex};
 use crate::segment::index::field_index::geo_index::{GeoConditionChecker, ReadOnlyGeoIndex};
 use crate::segment::index::field_index::map_index::MapConditionChecker;
 use crate::segment::index::field_index::map_index::read_only::ReadOnlyMapIndex;
 use crate::segment::index::field_index::null_index::{NullConditionChecker, ReadOnlyNullIndex};
-use crate::segment::index::field_index::numeric_index::{
-    RangeConditionChecker, ReadOnlyNumericIndexInner,
-};
+use crate::segment::index::field_index::numeric_index::{RangeConditionChecker, ReadOnlyNumericIndexInner};
 use crate::segment::types::{
     FloatPayloadType, GeoBoundingBox, GeoRadius, IntPayloadType, PolygonWrapper, UuidIntType,
 };
@@ -68,23 +62,6 @@ impl UniversalReadExt for MmapFile {
     fn condition_checker_numeric_uuid    <'a>(i: RangeCC<'a, Self, UuidIntType>)      -> EnumCC<'a> { EnumCC::NumericUuidRoMmap   (i) }
 }
 
-#[cfg(target_os = "linux")]
-#[rustfmt::skip]
-impl UniversalReadExt for IoUringFile {
-    fn condition_checker_bool            <'a>(i: BoolCC<'a, Self>)                    -> EnumCC<'a> { EnumCC::BoolRoIoUring          (i) }
-    fn condition_checker_full_text       <'a>(i: FullTextCC<'a, Self>)                -> EnumCC<'a> { EnumCC::FullTextRoIoUring      (i) }
-    fn condition_checker_geo_bounding_box<'a>(i: GeoCC<'a, Self, GeoBoundingBox>)     -> EnumCC<'a> { EnumCC::GeoBoundingBoxRoIoUring(i) }
-    fn condition_checker_geo_polygon     <'a>(i: GeoCC<'a, Self, PolygonWrapper>)     -> EnumCC<'a> { EnumCC::GeoPolygonRoIoUring    (i) }
-    fn condition_checker_geo_radius      <'a>(i: GeoCC<'a, Self, GeoRadius>)          -> EnumCC<'a> { EnumCC::GeoRadiusRoIoUring     (i) }
-    fn condition_checker_map_int         <'a>(i: MapCC<'a, Self, IntPayloadType>)     -> EnumCC<'a> { EnumCC::MapIntRoIoUring        (i) }
-    fn condition_checker_map_str         <'a>(i: MapCC<'a, Self, str>)                -> EnumCC<'a> { EnumCC::MapStrRoIoUring        (i) }
-    fn condition_checker_map_uuid        <'a>(i: MapCC<'a, Self, UuidIntType>)        -> EnumCC<'a> { EnumCC::MapUuidRoIoUring       (i) }
-    fn condition_checker_null            <'a>(i: NullCC<'a, Self>)                    -> EnumCC<'a> { EnumCC::NullRoIoUring          (i) }
-    fn condition_checker_numeric_float   <'a>(i: RangeCC<'a, Self, FloatPayloadType>) -> EnumCC<'a> { EnumCC::NumericFloatRoIoUring  (i) }
-    fn condition_checker_numeric_int     <'a>(i: RangeCC<'a, Self, IntPayloadType>)   -> EnumCC<'a> { EnumCC::NumericIntRoIoUring    (i) }
-    fn condition_checker_numeric_uuid    <'a>(i: RangeCC<'a, Self, UuidIntType>)      -> EnumCC<'a> { EnumCC::NumericUuidRoIoUring   (i) }
-}
-
 // TODO: add enum variants for these
 #[rustfmt::skip]
 impl<R: DiskCacheRemote> UniversalReadExt for DiskCache<R> {
@@ -118,3 +95,4 @@ impl UniversalReadExt for ReadOnly<MmapFile> {
     fn condition_checker_numeric_int     <'a>(i: RangeCC<'a, Self, IntPayloadType>)   -> EnumCC<'a> { EnumCC::Dyn(Box::new(i)) }
     fn condition_checker_numeric_uuid    <'a>(i: RangeCC<'a, Self, UuidIntType>)      -> EnumCC<'a> { EnumCC::Dyn(Box::new(i)) }
 }
+

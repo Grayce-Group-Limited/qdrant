@@ -1,5 +1,5 @@
-use crate::segment::types::Filter;
 use schemars::JsonSchema;
+use crate::segment::types::Filter;
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 

@@ -1,31 +1,51 @@
 //! Opening and preopening (prefetch scheduling) of the read-only tracker.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitslice::StoredBitSlice;
-use crate::common::universal_io::{
-    CachedReadFs, OpenOptions, Populate, TypedStorage, UniversalRead, UniversalReadFs,
-};
+use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs};
 
 use super::ReadOnlyDiskIdTracker;
+use super::versions::ReadOnlyVersions;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::id_tracker::disk_id_tracker::reader::DiskMappingReader;
-use crate::segment::id_tracker::immutable_id_tracker::{deleted_path, version_mapping_path};
-use crate::segment::types::SeqNumberType;
+use crate::segment::id_tracker::immutable_id_tracker::deleted_path;
 
 impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
-    pub(super) fn open_options() -> OpenOptions {
+    /// No commit mark: the format is fully committed once present.
+    pub fn commit_mark_path(_segment_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// No commit mark, so no bound: see [`Self::commit_mark_path`].
+    pub fn max_committed_offset(
+        _fs: &impl CachedReadFs,
+        _segment_path: &Path,
+    ) -> Option<PointOffsetType> {
+        None
+    }
+
+    /// An `Auto` populate preloads, as search reads versions per result.
+    pub(super) fn open_options(populate: Populate) -> OpenOptions {
+        let populate = match populate {
+            Populate::Auto => Populate::PreferBackground,
+            Populate::No
+            | Populate::Blocking
+            | Populate::PreferBackground
+            | Populate::Partial(_) => populate,
+        };
         OpenOptions {
             writeable: false,
             need_sequential: false,
-            populate: Populate::No,
+            populate,
             advice: AdviceSetting::Global,
         }
     }
 
-    fn deleted_open_options() -> OpenOptions {
+    pub(super) fn deleted_open_options() -> OpenOptions {
         OpenOptions {
             writeable: false,
             need_sequential: false,
@@ -37,33 +57,39 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
 
     /// Schedule background prefetch of every file [`try_open`](Self::try_open)
     /// will read. Returns `false` (nothing scheduled) when the tracker is not
-    /// in the on-disk format.
+    /// in the on-disk format. `populate` is the placement of the per-point
+    /// data, see [`open`](Self::open).
     pub fn try_preopen(
         fs: &impl CachedReadFs<File = S>,
         segment_path: &Path,
+        populate: Populate,
     ) -> OperationResult<bool> {
-        if !DiskMappingReader::try_preopen(fs, segment_path)? {
+        if !DiskMappingReader::try_preopen(fs, segment_path, populate)? {
             return Ok(false);
         }
 
-        let options = Self::open_options();
-        fs.schedule_prefetch(&version_mapping_path(segment_path), Some(options), None)?;
-        fs.schedule_prefetch(
+        ReadOnlyVersions::schedule_preopen(fs, segment_path, populate)?;
+        fs.schedule_open(
             &deleted_path(segment_path),
             Some(Self::deleted_open_options()),
             None,
-        )?;
+        );
 
         Ok(true)
     }
 
     /// Open a read-only disk id tracker at `segment_path`; all per-point data
-    /// except the `is_uuid` bitmap stays on the backing store.
+    /// except the `is_uuid` bitmap stays on the backing store. A populating
+    /// `populate` primes the page cache with the mapping and versions.
     ///
     /// Errors if the segment is not in the on-disk format; use
     /// [`try_open`](Self::try_open) to probe without erroring.
-    pub fn open(fs: &impl UniversalReadFs<File = S>, segment_path: &Path) -> OperationResult<Self> {
-        Self::try_open(fs, segment_path)?.ok_or_else(|| {
+    pub fn open(
+        fs: &impl UniversalReadFs<File = S>,
+        segment_path: &Path,
+        populate: Populate,
+    ) -> OperationResult<Self> {
+        Self::try_open(fs, segment_path, populate)?.ok_or_else(|| {
             OperationError::service_error(format!(
                 "on-disk id tracker not found in segment {}",
                 segment_path.display(),
@@ -76,19 +102,13 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
     pub fn try_open(
         fs: &impl UniversalReadFs<File = S>,
         segment_path: &Path,
+        populate: Populate,
     ) -> OperationResult<Option<Self>> {
-        let Some(reader) = DiskMappingReader::try_open(fs, segment_path)? else {
+        let Some(reader) = DiskMappingReader::try_open(fs, segment_path, populate)? else {
             return Ok(None);
         };
 
-        let options = Self::open_options();
-
-        let versions = TypedStorage::<S, SeqNumberType>::new(fs.open(
-            version_mapping_path(segment_path),
-            options,
-            Default::default(),
-        )?);
-        let versions_len = versions.len()?;
+        let versions = ReadOnlyVersions::open(fs, segment_path, populate)?;
 
         let deleted_file = StoredBitSlice::open(
             fs,
@@ -101,7 +121,6 @@ impl<S: UniversalRead> ReadOnlyDiskIdTracker<S> {
             path: segment_path.to_path_buf(),
             reader,
             versions,
-            versions_len,
             deleted_file,
             deleted_full: OnceLock::new(),
         }))

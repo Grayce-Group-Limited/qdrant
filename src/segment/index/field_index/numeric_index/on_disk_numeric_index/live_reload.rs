@@ -1,7 +1,6 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::field_index::LiveReload;
@@ -13,14 +12,20 @@ use crate::segment::index::field_index::on_disk_point_to_values::StoredValue;
 impl<T: Encodable + Numericable + Default + StoredValue + 'static, S: UniversalRead> LiveReload
     for OnDiskNumericIndex<T, S>
 {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        _fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        Ok(Vec::new())
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        _fs: &S::Fs,
+        _fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         _new_points: &SortedSlice<'_, PointOffsetType>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         // No on-disk state changes on reload: this index is immutable, so only
         // the in-memory deletion bitvec is patched. `fs` / `new_points` are

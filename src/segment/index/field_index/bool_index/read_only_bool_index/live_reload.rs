@@ -1,6 +1,6 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalReadFs};
 
 use super::ReadOnlyBoolIndex;
 use crate::segment::common::operation_error::OperationResult;
@@ -8,19 +8,33 @@ use crate::segment::index::UniversalReadExt;
 use crate::segment::index::field_index::LiveReload;
 
 impl<S: UniversalReadExt> LiveReload for ReadOnlyBoolIndex<S> {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        cached_fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        let mut futs = self.storage.trues_flags.live_preload(cached_fs)?;
+        futs.extend(self.storage.falses_flags.live_preload(cached_fs)?);
+        Ok(futs)
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
-        _deleted_points: &SortedSlice<'_, PointOffsetType>,
+        fs: &Fs,
+        deleted_points: &SortedSlice<'_, PointOffsetType>,
         _new_points: &SortedSlice<'_, PointOffsetType>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
-        // Resync each flag set from its on-disk state; the point deltas are
-        // irrelevant, the flag files are the source of truth.
+        // Resync each flag set from its on-disk state, and clear the newly deleted
+        // points: the files keep their flags
         self.storage.trues_flags.live_reload(fs)?;
         self.storage.falses_flags.live_reload(fs)?;
+        self.storage
+            .trues_flags
+            .remove(deleted_points.iter().copied());
+        self.storage
+            .falses_flags
+            .remove(deleted_points.iter().copied());
 
         // Re-derive the counts from the just-resynced bitmaps, but only if they
         // were computed before: an untouched index must not pay for the bitmap

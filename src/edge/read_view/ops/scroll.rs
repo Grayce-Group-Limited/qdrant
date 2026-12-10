@@ -1,8 +1,12 @@
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
 
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
+use crate::common::ambient;
+use crate::common::reason::Reason;
 use crate::common::types::DeferredBehavior;
+use itertools::Itertools as _;
+use rand::RngExt;
+use rand::distr::weighted::WeightedIndex;
+use rand::rngs::StdRng;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::order_by::{Direction, OrderBy};
 use crate::segment::entry::ReadSegmentEntry;
@@ -11,10 +15,6 @@ use crate::shard::query::scroll::{QueryScrollRequestInternal, ScrollOrder};
 use crate::shard::retrieve::record_internal::RecordInternal;
 use crate::shard::retrieve::retrieve_blocking::retrieve_over;
 use crate::shard::scroll::ScrollRequestInternal;
-use itertools::Itertools as _;
-use rand::RngExt;
-use rand::distr::weighted::WeightedIndex;
-use rand::rngs::StdRng;
 
 use crate::edge::read_view::{EdgeReadView, ReadSegmentHandle};
 
@@ -23,6 +23,8 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         &self,
         request: ScrollRequestInternal,
     ) -> OperationResult<(Vec<RecordInternal>, Option<PointIdType>)> {
+        self.check_stopped()?;
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let ScrollRequestInternal {
             offset,
             limit,
@@ -44,7 +46,6 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     &with_payload,
                     &with_vector,
                     filter.as_ref(),
-                    HwMeasurementAcc::disposable_edge(),
                 )?;
                 let next_offset = if records.len() > limit {
                     let last_record = records.pop().unwrap();
@@ -67,7 +68,6 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                     &with_vector,
                     filter.as_ref(),
                     &order_by,
-                    HwMeasurementAcc::disposable_edge(),
                 )?;
                 Ok((records, None))
             }
@@ -78,6 +78,8 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         &self,
         request: &QueryScrollRequestInternal,
     ) -> OperationResult<Vec<ScoredPoint>> {
+        self.check_stopped()?;
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let QueryScrollRequestInternal {
             limit,
             with_vector,
@@ -87,29 +89,15 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         } = request;
 
         let records = match scroll_order {
-            ScrollOrder::ById => self.scroll_by_id(
-                None,
-                *limit,
-                with_payload,
-                with_vector,
-                filter.as_ref(),
-                HwMeasurementAcc::disposable_edge(),
-            )?,
-            ScrollOrder::ByField(order_by) => self.scroll_by_field(
-                *limit,
-                with_payload,
-                with_vector,
-                filter.as_ref(),
-                order_by,
-                HwMeasurementAcc::disposable_edge(),
-            )?,
-            ScrollOrder::Random => self.scroll_randomly(
-                *limit,
-                with_payload,
-                with_vector,
-                filter.as_ref(),
-                HwMeasurementAcc::disposable_edge(),
-            )?,
+            ScrollOrder::ById => {
+                self.scroll_by_id(None, *limit, with_payload, with_vector, filter.as_ref())?
+            }
+            ScrollOrder::ByField(order_by) => {
+                self.scroll_by_field(*limit, with_payload, with_vector, filter.as_ref(), order_by)?
+            }
+            ScrollOrder::Random => {
+                self.scroll_randomly(*limit, with_payload, with_vector, filter.as_ref())?
+            }
         };
 
         let point_results = records
@@ -122,6 +110,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
                 vector: record.vector,
                 shard_key: record.shard_key,
                 order_value: record.order_value,
+                location: None,
             })
             .collect();
 
@@ -135,15 +124,14 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         with_payload_interface: &WithPayloadInterface,
         with_vector: &WithVector,
         filter: Option<&Filter>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> OperationResult<Vec<RecordInternal>> {
+        self.check_stopped()?;
         let per_segment = self.par_map_segments(|segment| {
             segment.read_segment().read_filtered(
                 offset,
                 Some(limit),
                 filter,
-                &AtomicBool::new(false),
-                &hw_measurement_acc.get_counter_cell(),
+                &self.is_stopped,
                 DeferredBehavior::VisibleOnly,
             )
         })?;
@@ -161,10 +149,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             &point_ids,
             &WithPayload::from(with_payload_interface),
             with_vector,
-            &AtomicBool::new(false),
-            hw_measurement_acc,
+            &self.is_stopped,
             DeferredBehavior::VisibleOnly,
         )?;
+        self.check_stopped()?;
 
         let ordered_points = point_ids
             .iter()
@@ -181,15 +169,14 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         with_vector: &WithVector,
         filter: Option<&Filter>,
         order_by: &OrderBy,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> OperationResult<Vec<RecordInternal>> {
+        self.check_stopped()?;
         let read_results = self.par_map_segments(|segment| {
             segment.read_segment().read_ordered_filtered(
                 Some(limit),
                 filter,
                 order_by,
-                &AtomicBool::new(false),
-                &hw_measurement_acc.get_counter_cell(),
+                &self.is_stopped,
                 DeferredBehavior::VisibleOnly,
             )
         })?;
@@ -209,10 +196,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             &point_ids,
             &WithPayload::from(with_payload_interface),
             with_vector,
-            &AtomicBool::new(false),
-            hw_measurement_acc,
+            &self.is_stopped,
             DeferredBehavior::VisibleOnly,
         )?;
+        self.check_stopped()?;
 
         let ordered_points = point_ids
             .iter()
@@ -233,18 +220,13 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         with_payload_interface: &WithPayloadInterface,
         with_vector: &WithVector,
         filter: Option<&Filter>,
-        hw_measurement_acc: HwMeasurementAcc,
     ) -> OperationResult<Vec<RecordInternal>> {
+        self.check_stopped()?;
         let per_segment = self.par_map_segments(|segment| {
             let segment = segment.read_segment();
 
             let point_count = segment.available_point_count_without_deferred();
-            let point_ids = segment.read_random_filtered(
-                limit,
-                filter,
-                &AtomicBool::new(false),
-                &hw_measurement_acc.get_counter_cell(),
-            )?;
+            let point_ids = segment.read_random_filtered(limit, filter, &self.is_stopped)?;
 
             OperationResult::Ok((point_count, point_ids))
         })?;
@@ -279,6 +261,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         // points from other segments. In total, the complexity is guaranteed to
         // be O(limit).
         while random_point_ids.len() < limit {
+            self.check_stopped()?;
             let segment_idx = rng.sample(&distribution);
             let segment_point_ids = &mut point_ids[segment_idx];
 
@@ -297,6 +280,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         // Therefore, we can ignore "proper" distribution, as it won't be accurate anyway.
         if random_point_ids.len() < limit {
             for point_id in point_ids.into_iter().flatten() {
+                self.check_stopped()?;
                 random_point_ids.insert(point_id);
                 if random_point_ids.len() >= limit {
                     break;
@@ -311,8 +295,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             &random_point_ids,
             &WithPayload::from(with_payload_interface),
             with_vector,
-            &AtomicBool::new(false),
-            hw_measurement_acc,
+            &self.is_stopped,
             DeferredBehavior::VisibleOnly,
         )?
         .into_values()

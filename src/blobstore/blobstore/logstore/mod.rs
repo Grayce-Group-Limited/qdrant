@@ -9,27 +9,27 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::common::counter::counter_cell::CounterCell;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::counter::referenced_counter::HwMetricRefCounter;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::{AccessPattern, Sequential};
 use crate::common::is_alive_lock::IsAliveLock;
 use crate::common::universal_io::{
-    Populate, UniversalAppend, UniversalRead, UniversalWriteFileOps, UserData,
+    OkNotFound as _, Populate, UniversalAppend, UniversalAppendFs, UniversalRead, UniversalReadFs,
+    UniversalWriteFs, UserData,
 };
 use page::AppendOnlyPages;
 use parking_lot::RwLock;
 pub(super) use reader::LogstoreReader;
 pub(super) use view::LogstoreView;
 
-use super::Flusher;
 use super::reader::CONFIG_FILENAME;
+use super::{Flusher, ITER_BATCH_SIZE};
 use crate::blobstore::Result;
 use crate::blobstore::blob::Blob;
 use crate::blobstore::config::{LogstoreConfig, StorageConfig};
 use crate::blobstore::error::BlobstoreError;
-use crate::blobstore::tracker::append_only::AppendOnlyTracker;
-use crate::blobstore::tracker::{PointOffset, ValuePointer};
+use crate::blobstore::tracker::compacted::CompactedTracker;
+use crate::blobstore::tracker::tracker_enum::TrackerEnum;
+use crate::blobstore::tracker::{PointOffset, TrackerRead, ValuePointer};
 
 /// Number of most recent mappings validated against the page file lengths when opening
 const OPEN_CHECK_MAPPINGS: PointOffset = 256;
@@ -39,11 +39,11 @@ const OPEN_CHECK_MAPPINGS: PointOffset = 256;
 /// Guards against page files that are missing or shorter than what the tracker references, for
 /// example after a partial copy or restore of the storage directory. Only the most recent
 /// mappings are checked to keep opening cheap.
-fn validate_consistency<S: UniversalRead>(
-    tracker: &AppendOnlyTracker<S>,
+fn validate_consistency<S: UniversalRead, T: TrackerRead>(
+    tracker: &T,
     pages: &AppendOnlyPages<S>,
 ) -> Result<()> {
-    let count = tracker.pointer_count();
+    let count = tracker.max_point_offset()?;
     let start = count.saturating_sub(OPEN_CHECK_MAPPINGS);
     for pointer in tracker
         .get_range::<Sequential>(start..count)?
@@ -85,15 +85,17 @@ fn validate_consistency<S: UniversalRead>(
 /// Values cannot be updated or deleted, and must be put at monotonically increasing point
 /// offsets. All files are read and written through the universal IO backend `S`.
 ///
+/// The tracker is in whichever format is on disk, see [`TrackerEnum`]. New storages always start
+/// with the append-only format.
+///
 /// Uses `Arc<RwLock<...>>` for the pages and tracker to support concurrent flushing.
 #[derive(Debug)]
 pub struct Logstore<V, S>
 where
     S: UniversalAppend + 'static,
 {
-    fs: S::Fs,
     pub(super) config: LogstoreConfig,
-    tracker: Arc<RwLock<AppendOnlyTracker<S>>>,
+    tracker: Arc<RwLock<TrackerEnum<S>>>,
     pages: Arc<RwLock<AppendOnlyPages<S>>>,
     base_path: PathBuf,
     /// Lock to prevent concurrent flushes and used for waiting for ongoing flushes to finish.
@@ -122,16 +124,18 @@ where
     ///
     /// `base_path` is the directory where the storage files will be stored.
     /// It should exist already.
-    pub(super) fn new(fs: S::Fs, base_path: PathBuf, config: LogstoreConfig) -> Result<Self> {
-        let tracker = AppendOnlyTracker::new(&fs, &base_path)?;
-        let pages = AppendOnlyPages::new(&fs, &base_path)?;
+    pub(super) fn new<Fs>(fs: &Fs, base_path: PathBuf, config: LogstoreConfig) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
+        let tracker = TrackerEnum::new(fs, &base_path)?;
+        let pages = AppendOnlyPages::new(fs, &base_path)?;
 
         let config_path = base_path.join(CONFIG_FILENAME);
         let config_bytes = serde_json::to_vec(&StorageConfig::AppendOnly(config.clone()))?;
         fs.atomic_save(&config_path, &config_bytes)?;
 
         Ok(Self {
-            fs,
             config,
             tracker: Arc::new(RwLock::new(tracker)),
             pages: Arc::new(RwLock::new(pages)),
@@ -141,19 +145,46 @@ where
         })
     }
 
+    /// Opens an existing append-only storage, or initializes a new one, creating `base_path` if
+    /// it is not there yet. Depends on the existence of the config file, like
+    /// [`Blobstore::open_or_create`](super::Blobstore::open_or_create).
+    ///
+    /// In case of opening, it ignores the `config_if_create` parameter. A storage created in
+    /// mutable mode is rejected, the two modes persist incompatible file formats.
+    pub fn open_or_create(
+        fs: &impl UniversalAppendFs<AppendFile = S>,
+        base_path: PathBuf,
+        config_if_create: LogstoreConfig,
+        populate: Populate,
+    ) -> Result<Self> {
+        match super::reader::read_config(fs, &base_path).ok_not_found()? {
+            Some(StorageConfig::AppendOnly(config)) => Self::open(fs, base_path, config, populate),
+            Some(StorageConfig::Mutable(_)) => Err(BlobstoreError::unsupported_operation(format!(
+                "storage at {} was created in mutable mode, it cannot be opened append-only",
+                base_path.display(),
+            ))),
+            None => {
+                fs.create_dir(&base_path)?;
+                Self::new(fs, base_path, config_if_create)
+            }
+        }
+    }
+
     /// Open an existing storage at the given path, with the already read config.
-    pub(super) fn open(
-        fs: S::Fs,
+    pub(super) fn open<Fs>(
+        fs: &Fs,
         base_path: PathBuf,
         config: LogstoreConfig,
         populate: Populate,
-    ) -> Result<Self> {
-        let tracker = AppendOnlyTracker::open_writable(&fs, &base_path, populate)?;
-        let pages = AppendOnlyPages::open(&fs, &base_path, true, populate)?;
+    ) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
+        let tracker = TrackerEnum::open_writable(fs, &base_path, populate)?;
+        let pages = AppendOnlyPages::open(fs, &base_path, true, populate)?;
         validate_consistency(&tracker, &pages)?;
 
         Ok(Self {
-            fs,
             config,
             tracker: Arc::new(RwLock::new(tracker)),
             pages: Arc::new(RwLock::new(pages)),
@@ -165,7 +196,10 @@ where
 
     /// Create an [`LogstoreView`] by locking tracker and pages, then call `f` with the
     /// view.
-    pub(super) fn with_view<R>(&self, f: impl FnOnce(LogstoreView<'_, V, S>) -> R) -> R {
+    pub(super) fn with_view<R>(
+        &self,
+        f: impl FnOnce(LogstoreView<'_, V, S, TrackerEnum<S>>) -> R,
+    ) -> R {
         let tracker = self.tracker.read();
         let pages = self.pages.read();
         f(LogstoreView::new(&self.config, &tracker, &pages))
@@ -182,13 +216,17 @@ where
     /// rejected, the storage is append-only.
     ///
     /// Always returns false on success, as values can never be updated.
-    pub(super) fn put_value(
+    pub fn put_value<Fs>(
         &mut self,
+        fs: &Fs,
         point_offset: PointOffset,
         value: &V,
-        hw_counter: HwMetricRefCounter,
-    ) -> Result<bool> {
-        self.put_value_bytes(point_offset, value.to_bytes(), hw_counter)
+        hw_metric: HwMetric,
+    ) -> Result<bool>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
+        self.put_value_bytes(fs, point_offset, value.to_bytes(), hw_metric)
     }
 
     /// Put an already serialized value in the storage.
@@ -199,12 +237,16 @@ where
     /// See [`put_value`](Self::put_value) for buffering and append-only semantics.
     // Takes &mut self for signature parity with the mutable variant
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(super) fn put_value_bytes(
+    pub(super) fn put_value_bytes<Fs>(
         &mut self,
+        fs: &Fs,
         point_offset: PointOffset,
         value_bytes: Vec<u8>,
-        hw_counter: HwMetricRefCounter,
-    ) -> Result<bool> {
+        hw_metric: HwMetric,
+    ) -> Result<bool>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         // Validate before buffering anything, a rejected put must not leave data behind
         let next = self.tracker.read().pointer_count();
         if point_offset < next {
@@ -218,7 +260,7 @@ where
         let comp_value = self.config.compression.compress(value_bytes);
         let value_size = comp_value.len();
 
-        hw_counter.incr_delta(value_size);
+        hw_metric.bump(value_size);
 
         let value_size = u32::try_from(value_size)
             .map_err(|_| BlobstoreError::service_error("value is too large"))?;
@@ -227,7 +269,7 @@ where
         let (page_id, offset) =
             self.pages
                 .write()
-                .append_value(&self.fs, &comp_value, page_capacity_bytes)?;
+                .append_value(fs, &comp_value, page_capacity_bytes)?;
 
         self.tracker
             .write()
@@ -246,14 +288,40 @@ where
     /// Clear the storage, going back to the initial state.
     ///
     /// Completely wipes the storage, and recreates it in append-only mode.
-    pub(super) fn clear(&mut self) -> Result<()> {
+    pub(super) fn clear<Fs>(&mut self, fs: &Fs) -> Result<()>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         self.is_alive_flush_lock.blocking_mark_dead();
 
-        self.fs.remove_dir(&self.base_path)?;
-        self.fs.create_dir(&self.base_path)?;
+        fs.remove_dir(&self.base_path)?;
+        fs.create_dir(&self.base_path)?;
 
-        *self = Self::new(self.fs.clone(), self.base_path.clone(), self.config.clone())?;
+        *self = Self::new(fs, self.base_path.clone(), self.config.clone())?;
 
+        Ok(())
+    }
+
+    /// Hold the mappings in the compacted tracker format from now on, see [`TrackerEnum`]. Does
+    /// nothing if the tracker is compacted already.
+    ///
+    /// The append-only file is removed right away, the next flush saves the compacted one after
+    /// the value data as always. Until then the storage on disk has no tracker file and cannot be
+    /// opened, so this suits a storage being built, which a crash discards anyway.
+    pub(super) fn make_immutable<Fs: UniversalWriteFs>(&self, fs: &Fs) -> Result<()> {
+        let mut tracker = self.tracker.write();
+        let (compacted, append_only_files) = match &*tracker {
+            TrackerEnum::AppendOnly(append_only) => (
+                CompactedTracker::from_tracker(fs, &self.base_path, append_only)?,
+                append_only.files(),
+            ),
+            TrackerEnum::Compacted(_) => return Ok(()),
+        };
+        // Drops the append-only file handle before the file is removed
+        *tracker = TrackerEnum::Compacted(compacted);
+        for path in append_only_files {
+            fs.remove(&path)?;
+        }
         Ok(())
     }
 
@@ -262,9 +330,11 @@ where
     /// Takes ownership because this function leaves the storage in an inconsistent state which
     /// does not allow further usage. Use [`clear`](Self::clear) instead to clear and reuse the
     /// storage.
-    pub(super) fn wipe(self) -> Result<()> {
+    pub(super) fn wipe<Fs>(self, fs: &Fs) -> Result<()>
+    where
+        Fs: UniversalWriteFs<AppendFile = S>,
+    {
         let Self {
-            fs,
             config: _,
             tracker,
             pages,
@@ -291,9 +361,8 @@ where
     pub(super) fn get_value<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<V>> {
-        self.with_view(|view| view.get_value::<P>(point_offset, hw_counter))
+        self.with_view(|view| view.get_value::<P>(point_offset))
     }
 
     /// Get the serialized value for a given point offset.
@@ -302,10 +371,9 @@ where
     pub(super) fn get_value_bytes<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<Vec<u8>>> {
         self.with_view(|view| {
-            let bytes = view.get_value_bytes::<P>(point_offset, hw_counter)?;
+            let bytes = view.get_value_bytes::<P>(point_offset)?;
             Ok(bytes.map(Cow::into_owned))
         })
     }
@@ -315,7 +383,7 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         mut callback: impl FnMut(U, PointOffset, Option<V>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -329,7 +397,7 @@ where
                     callback(user_data, point_offset, value)?;
                     Ok(true)
                 },
-                hw_counter_cell,
+                hw_metric,
             )
         })?;
 
@@ -341,7 +409,7 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         mut callback: impl FnMut(U, PointOffset, Option<&[u8]>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -355,7 +423,7 @@ where
                     callback(user_data, point_offset, bytes)?;
                     Ok(true)
                 },
-                hw_counter_cell,
+                hw_metric,
             )
         })?;
 
@@ -375,18 +443,20 @@ where
         self.tracker.read().pointer_count()
     }
 
+    /// Heap RAM held beyond the page cache of the files, see [`TrackerEnum::ram_usage_bytes`].
+    pub(super) fn ram_usage_bytes(&self) -> usize {
+        self.tracker.read().ram_usage_bytes()
+    }
+
     /// Iterate over all values and execute callback for each one. Missing values are skipped.
     ///
     /// Return `false` from the callback to stop iteration early.
-    pub(super) fn iter<F, E>(
-        &self,
-        mut callback: F,
-        hw_counter: HwMetricRefCounter,
-    ) -> Result<(), E>
+    pub(super) fn iter<F, E>(&self, mut callback: F, hw_metric: HwMetric) -> Result<(), E>
     where
         F: FnMut(PointOffset, V) -> Result<bool, E>,
         E: From<BlobstoreError>,
     {
+        let mut batch = Vec::new();
         let mut current_offset = 0;
         let mut max_offset = PointOffset::MAX;
 
@@ -398,19 +468,23 @@ where
             // See:
             // - https://github.com/qdrant/qdrant/pull/7983
             // - https://github.com/qdrant/qdrant/pull/8248
-            const BATCH_SIZE: PointOffset = 256;
-
             self.with_view(|view| -> Result<_, E> {
-                max_offset = view.max_point_offset();
+                max_offset = view.max_point_offset()?;
 
                 if current_offset >= max_offset {
                     return Ok(());
                 }
 
-                let end_offset = current_offset.saturating_add(BATCH_SIZE).min(max_offset);
+                let end_offset = current_offset
+                    .saturating_add(ITER_BATCH_SIZE)
+                    .min(max_offset);
 
-                should_continue =
-                    view.iter_range(current_offset..end_offset, &mut callback, hw_counter)?;
+                should_continue = view.iter_range(
+                    current_offset..end_offset,
+                    &mut batch,
+                    &mut callback,
+                    hw_metric,
+                )?;
 
                 if should_continue {
                     current_offset = end_offset;
@@ -431,7 +505,7 @@ impl<V, S: UniversalAppend + 'static> Logstore<V, S> {
     /// and syncs them, then does the same for the pending mappings in the tracker file. This
     /// order guarantees that a mapping on disk never points at value data that is not durable
     /// yet.
-    pub(super) fn flusher(&self) -> Flusher {
+    pub fn flusher(&self) -> Flusher {
         // Only values and mappings put up to this point are persisted, puts made during the
         // flush stay buffered for the next flush. The two watermarks are consistent with each
         // other: puts take &mut self, so no put can happen between capturing them.
@@ -462,7 +536,7 @@ impl<V, S: UniversalAppend + 'static> Logstore<V, S> {
             let tracker_flusher = {
                 let mut tracker_guard = tracker.write();
                 tracker_guard.write_pending(target)?;
-                tracker_guard.flusher()
+                tracker_guard.flusher(target)
             };
             tracker_flusher()?;
 
@@ -482,7 +556,6 @@ impl<V, S: UniversalAppend + 'static> Logstore<V, S> {
     /// Ask to evict the tracker and all pages from the RAM cache.
     pub(super) fn clear_cache(&self) -> crate::blobstore::Result<()> {
         let Self {
-            fs: _,
             config: _,
             tracker,
             pages,

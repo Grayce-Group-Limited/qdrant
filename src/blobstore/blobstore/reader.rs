@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
-use crate::common::counter::counter_cell::CounterCell;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::counter::referenced_counter::HwMetricRefCounter;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::universal_io::{
-    CachedReadFs, OkNotFound, Populate, UniversalRead, UniversalReadFs, UserData, read_json_via,
+    CachedReadFs, OkNotFound, Populate, PreloadFuture, UniversalRead, UniversalReadFs, UserData,
+    read_json_via,
 };
 use strum::IntoEnumIterator;
 
@@ -17,6 +16,7 @@ use crate::blobstore::blob::Blob;
 use crate::blobstore::config::{Mode, StorageConfig};
 use crate::blobstore::error::BlobstoreError;
 use crate::blobstore::tracker::PointOffset;
+use crate::blobstore::tracker::tracker_enum::TrackerEnum;
 
 pub(super) const CONFIG_FILENAME: &str = "config.json";
 
@@ -30,7 +30,7 @@ pub(super) const CONFIG_FILENAME: &str = "config.json";
 #[derive(Debug)]
 pub enum BlobstoreReader<V, S: UniversalRead> {
     Gridstore(GridstoreReader<V, S>),
-    Logstore(LogstoreReader<V, S>),
+    Logstore(LogstoreReader<V, S, TrackerEnum<S>>),
 }
 
 impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
@@ -45,7 +45,7 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     ) -> Result<()> {
         // schedule config file, so the config read in `open` is served from the prefetch pool
         let config_path = base_path.join(CONFIG_FILENAME);
-        fs.schedule_prefetch(&config_path, None, None)?;
+        fs.schedule_open(&config_path, None, None);
 
         // Don't read config now; instead, probe all modes and ignore not-found errors
         for mode in Mode::iter() {
@@ -54,7 +54,8 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
                     GridstoreReader::<V, S>::preopen(fs, &base_path, populate).ok_not_found()?;
                 }
                 Mode::AppendOnly => {
-                    LogstoreReader::<V, S>::preopen(fs, &base_path, populate).ok_not_found()?;
+                    LogstoreReader::<V, S, TrackerEnum<S>>::preopen(fs, &base_path, populate)
+                        .ok_not_found()?;
                 }
             }
         }
@@ -113,18 +114,14 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     pub fn max_point_offset(&self) -> Result<PointOffset> {
         match self {
             Self::Gridstore(reader) => reader.max_point_offset(),
-            Self::Logstore(reader) => Ok(reader.max_point_offset()),
+            Self::Logstore(reader) => reader.max_point_offset(),
         }
     }
 
-    pub fn get_value<P: AccessPattern>(
-        &self,
-        point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
-    ) -> Result<Option<V>> {
+    pub fn get_value<P: AccessPattern>(&self, point_offset: PointOffset) -> Result<Option<V>> {
         match self {
-            Self::Gridstore(reader) => reader.get_value::<P>(point_offset, hw_counter),
-            Self::Logstore(reader) => reader.get_value::<P>(point_offset, hw_counter),
+            Self::Gridstore(reader) => reader.get_value::<P>(point_offset),
+            Self::Logstore(reader) => reader.get_value::<P>(point_offset),
         }
     }
 
@@ -135,11 +132,10 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     pub fn get_value_bytes<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Gridstore(reader) => reader.get_value_bytes::<P>(point_offset, hw_counter),
-            Self::Logstore(reader) => reader.get_value_bytes::<P>(point_offset, hw_counter),
+            Self::Gridstore(reader) => reader.get_value_bytes::<P>(point_offset),
+            Self::Logstore(reader) => reader.get_value_bytes::<P>(point_offset),
         }
     }
 
@@ -147,19 +143,14 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     /// Missing values are skipped.
     ///
     /// Return `false` from the callback to stop iteration early.
-    pub fn iter<F, E>(
-        &self,
-        max_id: PointOffset,
-        callback: F,
-        hw_counter: HwMetricRefCounter,
-    ) -> Result<(), E>
+    pub fn iter<F, E>(&self, max_id: PointOffset, callback: F, hw_metric: HwMetric) -> Result<(), E>
     where
         F: FnMut(PointOffset, V) -> Result<bool, E>,
         E: From<BlobstoreError>,
     {
         match self {
-            Self::Gridstore(reader) => reader.iter(max_id, callback, hw_counter),
-            Self::Logstore(reader) => reader.iter(max_id, callback, hw_counter),
+            Self::Gridstore(reader) => reader.iter(max_id, callback, hw_metric),
+            Self::Logstore(reader) => reader.iter(max_id, callback, hw_metric),
         }
     }
 
@@ -167,7 +158,7 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         callback: impl FnMut(U, PointOffset, Option<V>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -176,10 +167,10 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     {
         match self {
             Self::Gridstore(reader) => {
-                reader.read_values::<P, U, E>(point_offsets, callback, hw_counter_cell)
+                reader.read_values::<P, U, E>(point_offsets, callback, hw_metric)
             }
             Self::Logstore(reader) => {
-                reader.read_values::<P, U, E>(point_offsets, callback, hw_counter_cell)
+                reader.read_values::<P, U, E>(point_offsets, callback, hw_metric)
             }
         }
     }
@@ -190,7 +181,7 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         callback: impl FnMut(U, PointOffset, Option<&[u8]>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -199,10 +190,10 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     {
         match self {
             Self::Gridstore(reader) => {
-                reader.read_values_bytes::<P, U, E>(point_offsets, callback, hw_counter_cell)
+                reader.read_values_bytes::<P, U, E>(point_offsets, callback, hw_metric)
             }
             Self::Logstore(reader) => {
-                reader.read_values_bytes::<P, U, E>(point_offsets, callback, hw_counter_cell)
+                reader.read_values_bytes::<P, U, E>(point_offsets, callback, hw_metric)
             }
         }
     }
@@ -217,6 +208,13 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
         }
     }
 
+    pub fn live_preload<Fs: CachedReadFs<File = S>>(&self, fs: &Fs) -> Result<Vec<PreloadFuture>> {
+        match self {
+            Self::Gridstore(reader) => reader.live_preload(fs),
+            Self::Logstore(reader) => reader.live_preload(fs),
+        }
+    }
+
     /// This method reloads the Blobstore data from "disk", so that
     /// it should make newly written data is readable.
     ///
@@ -225,7 +223,7 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
     /// - Only appending new data is supported, for modifications of existing data there are no consistency guarantees.
     /// - Partial writes are possible, it is up to the caller to read only fully written data.
     ///
-    pub fn live_reload(&mut self, fs: &S::Fs) -> Result<()> {
+    pub fn live_reload<Fs: UniversalReadFs<File = S>>(&mut self, fs: &Fs) -> Result<()> {
         match self {
             Self::Gridstore(reader) => reader.live_reload(fs),
             Self::Logstore(reader) => reader.live_reload(fs),
@@ -235,10 +233,10 @@ impl<V: Blob, S: UniversalRead> BlobstoreReader<V, S> {
 
 impl<V, S: UniversalRead> BlobstoreReader<V, S> {
     /// Returns `true` if BlobstoreReader is on disk, i.e. not populated on start/reload
-    pub fn is_on_disk(&self) -> bool {
+    pub fn is_cold(&self) -> bool {
         match self {
-            Self::Gridstore(reader) => reader.is_on_disk(),
-            Self::Logstore(reader) => reader.is_on_disk(),
+            Self::Gridstore(reader) => reader.is_cold(),
+            Self::Logstore(reader) => reader.is_cold(),
         }
     }
 

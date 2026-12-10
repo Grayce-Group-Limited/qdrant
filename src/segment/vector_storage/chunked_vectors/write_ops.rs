@@ -1,12 +1,12 @@
 use std::cmp::max;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::universal_io::UniversalWrite;
 use num_traits::AsPrimitive;
 
 use super::ChunkedVectors;
 use super::chunks::create_chunk;
-use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::segment::common::operation_error::OperationResult;
 use crate::segment::vector_storage::VectorOffsetType;
 
 impl<T, S> ChunkedVectors<T, S>
@@ -26,13 +26,8 @@ where
         Ok(())
     }
 
-    pub fn insert(
-        &mut self,
-        key: VectorOffsetType,
-        vector: &[T],
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
-        self.insert_many(key, vector, 1, hw_counter)
+    pub fn insert(&mut self, key: VectorOffsetType, vector: &[T]) -> OperationResult<()> {
+        self.insert_many(key, vector, 1)
     }
 
     #[inline]
@@ -41,7 +36,6 @@ where
         start_key: VectorOffsetType,
         vectors: &[T],
         count: usize,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         assert_eq!(
             vectors.len(),
@@ -50,30 +44,23 @@ where
         );
 
         let start_key = start_key.as_();
-        let chunk_idx = self.inner.get_chunk_index(start_key);
-        let chunk_offset = self.inner.get_chunk_offset(start_key);
 
-        // check if the vectors fit in the chunk
-        if chunk_offset + vectors.len()
-            > self.inner.config.dim * self.inner.config.chunk_size_vectors
-        {
-            return Err(OperationError::service_error(format!(
-                "Vectors do not fit in the chunk. Chunk idx {chunk_idx}, chunk offset {chunk_offset}, vectors count {count}",
-            )));
-        }
-
-        // Ensure capacity
-        while chunk_idx >= self.inner.chunks.len() {
+        // Ensure capacity for the whole run up front, so the write loop below
+        // does not need `&mut self`
+        let last_key = start_key + count.saturating_sub(1);
+        while self.inner.config.get_chunk_index(last_key) >= self.inner.chunks.len() {
             self.add_chunk()?;
         }
 
-        let chunk = &mut self.inner.chunks[chunk_idx];
+        let mut rest = vectors;
+        for part in self.inner.config.split_run(start_key, count) {
+            let (elements, tail) = rest.split_at(part.count * self.inner.config.dim);
+            self.inner.chunks[part.chunk_idx]
+                .write((part.element_offset * size_of::<T>()) as u64, elements)?;
+            rest = tail;
+        }
 
-        chunk.write((chunk_offset * size_of::<T>()) as u64, vectors)?;
-
-        hw_counter
-            .vector_io_write_counter()
-            .incr_delta(size_of_val(vectors));
+        HwMetric::VectorIoWrite.bump(size_of_val(vectors));
 
         let new_len = max(self.status.len, start_key + count);
 
@@ -84,13 +71,9 @@ where
         Ok(())
     }
 
-    pub fn push(
-        &mut self,
-        vector: &[T],
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<VectorOffsetType> {
+    pub fn push(&mut self, vector: &[T]) -> OperationResult<VectorOffsetType> {
         let new_id = self.status.len;
-        self.insert(new_id, vector, hw_counter)?;
+        self.insert(new_id, vector)?;
         Ok(new_id)
     }
 }

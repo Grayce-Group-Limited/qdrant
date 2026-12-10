@@ -1,9 +1,6 @@
+use crate::common::ambient;
 use crate::common::bitvec::BitVec;
 use crate::common::condition_checker::{ConditionChecker, assert_congruence};
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-#[cfg(target_os = "linux")]
-use crate::common::universal_io::IoUringFs;
 use crate::common::universal_io::MmapFs;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
@@ -205,10 +202,9 @@ fn check_index<T: Serialize>(
             assert_eq!(builders.len(), 1);
             let mut builder = builders.pop().unwrap();
             builder.init().unwrap();
+            let _scope = ambient::test_guard();
             for (id, (row, _, _, _)) in (0u32..).zip(points) {
-                builder
-                    .add_point(id, &row.iter().collect_vec(), &HardwareCounterCell::new())
-                    .unwrap();
+                builder.add_point(id, &row.iter().collect_vec()).unwrap();
             }
             let mut index = builder.finalize().unwrap();
             for (id, &(_, _, removed, _)) in (0u32..).zip(points) {
@@ -218,7 +214,7 @@ fn check_index<T: Serialize>(
             }
 
             // Sanity check: `check()` is the same as `expected`
-            let checker = index.condition_checker(condition, HwMeasurementAcc::new());
+            let checker = index.condition_checker(condition);
             let checker = checker.unwrap().unwrap();
             for (id, &(_, _, _, expected)) in (0u32..).zip(points) {
                 assert_eq!(checker.check(id).unwrap(), expected, "{id}");
@@ -231,18 +227,8 @@ fn check_index<T: Serialize>(
             let index =
                 ReadOnlyFieldIndex::open(&MmapFs, dir, &field, schema, &r#type, n, &deleted, None);
             let index = index.unwrap().unwrap();
-            let checker = index.condition_checker(condition, HwMeasurementAcc::new());
+            let checker = index.condition_checker(condition);
             assert_congruence(&checker.unwrap().unwrap(), n as _, &mut rng);
-
-            #[cfg(target_os = "linux")]
-            {
-                let index = ReadOnlyFieldIndex::open(
-                    &IoUringFs, dir, &field, schema, &r#type, n, &deleted, None,
-                );
-                let index = index.unwrap().unwrap();
-                let checker = index.condition_checker(condition, HwMeasurementAcc::new());
-                assert_congruence(&checker.unwrap().unwrap(), n, &mut rng);
-            }
         }
     }
 }

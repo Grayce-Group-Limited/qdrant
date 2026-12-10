@@ -7,8 +7,8 @@ use fs_err as fs;
 use crate::common::ext::aligned_vec::ACow;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::universal_io::{
-    ListedFile, OpenOptions, UioResult, UniversalIoError, UniversalRead, UniversalReadFileOps,
-    UniversalReadFs, UserData, local_file_ops,
+    ListedFile, OpenOptions, UioResult, UniversalIoError, UniversalRead, UniversalReadFs, UserData,
+    local_file_ops,
 };
 
 mod cached_slice;
@@ -17,8 +17,15 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "testing"))]
 pub use cached_slice::CachedSlice;
-use controller::{CacheController, CacheRead};
+#[cfg(not(any(test, feature = "testing")))]
+use cached_slice::CachedSlice;
+#[cfg(any(test, feature = "testing"))]
+pub use controller::CacheController;
+#[cfg(not(any(test, feature = "testing")))]
+use controller::CacheController;
+use controller::CacheRead;
 use pipeline::DiskCacheReadPipeline;
 
 use super::UniversalKind;
@@ -82,7 +89,9 @@ pub struct BlockCacheFs {
     controller: Arc<CacheController>,
 }
 
-impl UniversalReadFileOps for BlockCacheFs {
+impl UniversalReadFs for BlockCacheFs {
+    type File = CachedSlice;
+    type OpenExtra = ();
     type ContextConfig = BlockCacheConfigContext;
 
     fn from_context(ctx: BlockCacheConfigContext) -> UioResult<Self> {
@@ -98,16 +107,6 @@ impl UniversalReadFileOps for BlockCacheFs {
     fn exists(&self, path: &Path) -> UioResult<bool> {
         fs::exists(path).map_err(UniversalIoError::from)
     }
-}
-
-// Deliberately no `UniversalWriteFileOps` impl: the block cache is strictly
-// read-only ([`CachedSlice`] neither writes nor appends, and `open` rejects
-// writeable opens). Mutations go straight to the underlying local
-// filesystem — `MmapFs`/`IoUringFs` over the very same paths.
-
-impl UniversalReadFs for BlockCacheFs {
-    type File = CachedSlice;
-    type OpenExtra = ();
 
     fn open(
         &self,
@@ -128,6 +127,11 @@ impl UniversalReadFs for BlockCacheFs {
     }
 }
 
+// Deliberately no `UniversalWriteFs` impl: the block cache is strictly
+// read-only ([`CachedSlice`] neither writes nor appends, and `open` rejects
+// writeable opens). Mutations go straight to the underlying local
+// filesystem — `MmapFs`/`IoUringFs` over the very same paths.
+
 impl UniversalRead for CachedSlice {
     type Fs = BlockCacheFs;
 
@@ -137,7 +141,7 @@ impl UniversalRead for CachedSlice {
         Self: 'a,
         U: UserData;
 
-    fn reopen(&mut self) -> UioResult<()> {
+    fn live_reload(&mut self) -> UioResult<()> {
         // TODO: revise if this is the best way to reopen
         *self = CachedSlice::open(&self.controller, &self.path)
             .map_err(|err| UniversalIoError::extract_not_found(err, &self.path))?;
@@ -165,6 +169,14 @@ impl UniversalRead for CachedSlice {
 
     fn populate_auto() -> bool {
         false
+    }
+
+    fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
+        self.will_need(byte_ranges.map(|range| {
+            let start = usize::try_from(range.start).expect("range.start is within usize");
+            let end = usize::try_from(range.end).expect("range.end is within usize");
+            start..end
+        }));
     }
 
     fn clear_ram_cache(&self) -> UioResult<()> {

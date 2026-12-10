@@ -8,18 +8,18 @@
 //! [`apply_batch`]: UpdateOnlyEdgeShard::apply_batch
 
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{UniversalAppendFs, UniversalReadFsAsync};
+use rayon::ThreadPool;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::fully_qualified_point::FullyQualifiedPoint;
 use crate::segment::types::{PointIdType, SeqNumberType};
 use crate::shard::operations::CollectionUpdateOperations;
-use rayon::ThreadPool;
 use uuid::Uuid;
 
 use crate::edge::update_only::UpdateOnlyEdgeShard;
 use crate::edge::update_only::apply::{locate_points, read_stored_points};
 use crate::edge::update_only::batch::UpdateBatchPlan;
-use crate::edge::update_only::holder::UpdateOnlySegmentHolder;
+use crate::edge::update_only::holder::LookupSegmentHolder;
 
 /// A resolved batch: one entry per touched point, in first-touched order.
 pub struct UpdateBatchPreview {
@@ -32,7 +32,11 @@ pub struct PointPreview {
     /// The newest stored copy of the point; `None` when no segment holds it.
     pub current: Option<PointCopy>,
     /// Every slot the point occupies across segments, the newest's included —
-    /// all of them are tombstoned when the action stores or deletes the point.
+    /// all of them are tombstoned when the action stores or deletes the point,
+    /// except the other segments' copies of a point stored past the
+    /// deferred-points threshold (see [`PointApplyRecord::shadowed`]).
+    ///
+    /// [`PointApplyRecord::shadowed`]: crate::PointApplyRecord::shadowed
     pub slots: Vec<(Uuid, PointOffsetType)>,
     pub action: PointAction,
 }
@@ -56,8 +60,13 @@ pub enum PointAction {
     /// Left untouched: the stored copy is already at or beyond the batch's
     /// version, so re-applying would move the point backwards.
     Skip,
+    /// Left untouched: every operation naming the point was rejected by its
+    /// update mode — an `insert_only` upsert of a point that is already
+    /// there. Nothing is written and no slot is retired.
+    Rejected,
     /// An operation that can only modify an existing point named one that no
-    /// segment holds; there is nothing to write.
+    /// segment holds; there is nothing to write. An `update_only` upsert of a
+    /// point that does not exist lands here.
     Missing,
 }
 
@@ -66,8 +75,8 @@ pub enum PointAction {
 /// into its [`PointAction`]. Reads only — the single decision stage behind
 /// both [`UpdateOnlyEdgeShard::preview_batch`] and
 /// [`UpdateOnlyEdgeShard::apply_batch`].
-pub(super) fn resolve_batch<S: UniversalRead + 'static>(
-    segments: &UpdateOnlySegmentHolder<S>,
+pub(super) fn resolve_batch<Fs: UniversalReadFsAsync>(
+    segments: &LookupSegmentHolder<Fs>,
     plan: UpdateBatchPlan,
     pool: &ThreadPool,
 ) -> OperationResult<Vec<PointPreview>> {
@@ -86,6 +95,7 @@ pub(super) fn resolve_batch<S: UniversalRead + 'static>(
             .map(|location| location.slots.clone())
             .unwrap_or_default();
 
+        let exists = current.is_some();
         // Already applied: the stored point is at or beyond this batch's
         // version, so re-applying would move it backwards.
         let already_applied = current
@@ -94,10 +104,19 @@ pub(super) fn resolve_batch<S: UniversalRead + 'static>(
 
         let action = if already_applied {
             PointAction::Skip
+        } else if !updates.applies_any(exists) {
+            // Every operation was rejected by its update mode. A rejected
+            // `update_only` upsert is the `Missing` case — an operation that
+            // can only modify an existing point, naming one that is not there.
+            if exists {
+                PointAction::Rejected
+            } else {
+                PointAction::Missing
+            }
         } else {
-            match updates.materialize(id, stored.remove(&id))? {
+            match updates.materialize(id, exists, stored.remove(&id))? {
                 Some(point) => PointAction::Store(Box::new(point)),
-                None if current.is_some() => PointAction::Delete,
+                None if exists => PointAction::Delete,
                 None => PointAction::Missing,
             }
         };
@@ -113,7 +132,7 @@ pub(super) fn resolve_batch<S: UniversalRead + 'static>(
     Ok(points)
 }
 
-impl<S: UniversalRead + 'static> UpdateOnlyEdgeShard<S> {
+impl<Fs: UniversalAppendFs> UpdateOnlyEdgeShard<Fs> {
     /// Resolve a batch without writing anything: what
     /// [`apply_batch`](Self::apply_batch) would do, reported per point.
     ///

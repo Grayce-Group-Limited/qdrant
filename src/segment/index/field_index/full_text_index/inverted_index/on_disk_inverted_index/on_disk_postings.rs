@@ -1,10 +1,11 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::common::generic_consts::{Random, Sequential};
 use crate::common::universal_io::{
-    OkNotFound, OpenOptions, ReadRange, UioResult, UniversalIoError, UniversalRead, UniversalReadFs,
+    CachedReadFs, OkNotFound, OpenOptions, ReadRange, UniversalIoError, UioResult, UniversalRead,
+    UniversalReadFs,
 };
 use crate::posting_list::{PostingList, PostingListView};
 use zerocopy::FromBytes;
@@ -39,6 +40,21 @@ type HeaderResult = Result<(TokenId, PostingListHeader), UniversalIoError>;
 struct HeadersBatch {
     headers: Vec<HeaderResult>,
     missing: Vec<TokenId>,
+}
+
+/// Schedule background prefetch of the postings file at `path` ahead of
+/// [`OnDiskPostings::open`], whatever its posting values. An open that
+/// populates nothing still prefetches the header `open` reads, so it does not
+/// wait on a read of its own.
+pub fn preopen_postings<S: UniversalRead>(
+    fs: &impl CachedReadFs<File = S>,
+    path: &Path,
+    mut options: OpenOptions,
+) {
+    options.populate = options
+        .populate
+        .or_partial(0..size_of::<PostingsHeader>() as u64);
+    fs.schedule_open(path, Some(options), None);
 }
 
 impl<V: ZerocopyPostingValue, S: UniversalRead> OnDiskPostings<V, S> {
@@ -173,6 +189,16 @@ impl<V: ZerocopyPostingValue, S: UniversalRead> OnDiskPostings<V, S> {
             return Ok(posting);
         }
         Ok(None)
+    }
+
+    /// [`PostingsHeader::total_tokens`], read at open.
+    pub fn total_tokens(&self) -> u64 {
+        self.header.total_tokens
+    }
+
+    /// Number of posting lists, one per token id.
+    pub fn posting_count(&self) -> usize {
+        self.header.posting_count
     }
 
     /// Number of elements in the posting list for `token_id`. Reads only the

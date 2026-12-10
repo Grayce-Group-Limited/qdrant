@@ -15,6 +15,11 @@ pub enum UniversalKind {
     IoUring,
     DiskCache,
     SimpleDiskCache,
+    /// Combined remote-blob + local-mirror handle with locally-buffered
+    /// appends (`io_bridge`'s `CachedBlobFile`). Reads are served like
+    /// [`SimpleDiskCache`](Self::SimpleDiskCache); appends become remotely
+    /// durable only when the flusher runs.
+    CachedBlob,
     S3,
     Gcs,
     Azure,
@@ -29,7 +34,9 @@ impl UniversalKind {
     /// or a remote object store.
     pub fn is_in_ram_or_mmap(self) -> bool {
         match self {
-            UniversalKind::Mmap | UniversalKind::SimpleDiskCache => true,
+            UniversalKind::Mmap | UniversalKind::SimpleDiskCache | UniversalKind::CachedBlob => {
+                true
+            }
             UniversalKind::IoUring
             | UniversalKind::DiskCache
             | UniversalKind::S3
@@ -45,6 +52,7 @@ impl UniversalKind {
             UniversalKind::IoUring
             | UniversalKind::DiskCache
             | UniversalKind::SimpleDiskCache
+            | UniversalKind::CachedBlob
             | UniversalKind::S3
             | UniversalKind::Gcs
             | UniversalKind::Azure
@@ -111,6 +119,7 @@ impl Populate {
 #[derive(Copy, Clone, Debug)]
 pub struct OpenOptions {
     pub writeable: bool,
+    // Not needed for one shot reeds
     pub need_sequential: bool,
     /// Populate RAM cache on open, if applicable for this implementation.
     pub populate: Populate,
@@ -120,11 +129,11 @@ pub struct OpenOptions {
 
 impl OpenOptions {
     /// The same options with `writeable` forced on, as
-    /// [`UniversalWriteFileOps::open_append`] opens them: an append handle
+    /// [`UniversalWriteFs::open_append`] opens them: an append handle
     /// mutates the file by definition, so the flag carries no information
     /// there.
     ///
-    /// [`UniversalWriteFileOps::open_append`]: super::UniversalWriteFileOps::open_append
+    /// [`UniversalWriteFs::open_append`]: super::UniversalWriteFs::open_append
     pub fn for_append(self) -> Self {
         let Self {
             writeable: _,
@@ -228,10 +237,10 @@ pub struct ReadBytesItem<U: UserData> {
     pub align: usize,
 }
 
-/// A single file matched by [`UniversalReadFileOps::list_files`]: its path
+/// A single file matched by [`UniversalReadFs::list_files`]: its path
 /// and size in bytes.
 ///
-/// [`UniversalReadFileOps::list_files`]: super::UniversalReadFileOps::list_files
+/// [`UniversalReadFs::list_files`]: super::UniversalReadFs::list_files
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ListedFile {
     pub path: std::path::PathBuf,
@@ -239,6 +248,9 @@ pub struct ListedFile {
     /// Last modification time, when the backend exposes one (local
     /// filesystems, object stores); `None` otherwise.
     pub last_modified: Option<std::time::SystemTime>,
+    /// Entity tag, when the backend exposes one (object stores); `None`
+    /// otherwise.
+    pub etag: Option<String>,
 }
 
 pub type ByteOffset = u64;
@@ -248,6 +260,9 @@ pub type FileIndex = usize;
 pub type Flusher = Box<dyn FnOnce() -> UioResult<()> + Send>;
 
 pub type UioResult<T> = Result<T, UniversalIoError>;
+
+/// A staged fetch from a `live_preload`, resolving to the fetch's error if it failed.
+pub type PreloadFuture = futures::future::BoxFuture<'static, UioResult<()>>;
 
 pub fn read_whole_via<Fs, T>(
     fs: &Fs,

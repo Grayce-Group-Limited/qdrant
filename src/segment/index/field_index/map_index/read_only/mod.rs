@@ -41,9 +41,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::common::counter::hardware_counter::HardwareCounterCell;
+    use crate::common::ambient;
+    use crate::common::bitvec::BitSlice;
     use crate::common::types::PointOffsetType;
-    use crate::common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFileOps};
+    use crate::common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFs};
     use itertools::Itertools as _;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -62,7 +63,7 @@ mod tests {
     #[test]
     fn parent_open_appendable_round_trip() {
         let dir = TempDir::with_prefix("ro_map_parent_gridstore").unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
 
         // Build via the writable gridstore builder (matches the existing map
         // tests' `IndexType::MutableGridstore` path).
@@ -77,7 +78,7 @@ mod tests {
             for (idx, values) in entries {
                 let values: Vec<Value> = values.iter().map(|v| Value::from(*v)).collect();
                 let values_ref: Vec<_> = values.iter().collect();
-                builder.add_point(*idx, &values_ref, &hw_counter).unwrap();
+                builder.add_point(*idx, &values_ref).unwrap();
             }
             builder.finalize().unwrap();
         }
@@ -87,10 +88,14 @@ mod tests {
         // The read-only filesystem context is `Default`.
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
         let fs = RoFs::from_context(Default::default()).unwrap();
-        let index: ReadOnlyMapIndex<str, ReadOnly<MmapFile>> =
-            ReadOnlyMapIndex::open_appendable(&fs, dir.path().to_path_buf())
-                .unwrap()
-                .unwrap();
+        let index: ReadOnlyMapIndex<str, ReadOnly<MmapFile>> = ReadOnlyMapIndex::open_appendable(
+            &fs,
+            dir.path().to_path_buf(),
+            PointOffsetType::MAX,
+            BitSlice::empty(),
+        )
+        .unwrap()
+        .unwrap();
 
         // Dispatcher wraps the leaf into the right variant.
         assert!(matches!(index, ReadOnlyMapIndex::Appendable(_)));
@@ -105,20 +110,9 @@ mod tests {
         let blue = FieldCondition::new_match(key, Match::from("blue".to_string()));
 
         assert_eq!(
-            index
-                .filter(&red, &hw_counter)
-                .unwrap()
-                .unwrap()
-                .collect_vec(),
+            index.filter(&red).unwrap().unwrap().collect_vec(),
             vec![0, 2],
         );
-        assert_eq!(
-            index
-                .filter(&blue, &hw_counter)
-                .unwrap()
-                .unwrap()
-                .collect_vec(),
-            vec![2],
-        );
+        assert_eq!(index.filter(&blue).unwrap().unwrap().collect_vec(), vec![2]);
     }
 }

@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::sorted_slice::SortedSlice;
-use crate::common::types::PointOffsetType;
 use ahash::AHashMap;
 use atomic_refcell::AtomicRefCell;
+use crate::common::sorted_slice::SortedSlice;
+use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalReadFs};
 
 use crate::segment::common::live_reload::LiveReload;
 use crate::segment::common::operation_error::OperationResult;
@@ -71,17 +71,28 @@ impl<S: UniversalReadExt> ReadOnlyStructPayloadIndex<S> {
 }
 
 impl<S: UniversalReadExt> LiveReload for ReadOnlyStructPayloadIndex<S> {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        let mut futs = Vec::new();
+        for field_index in self.field_indexes.values().flatten() {
+            futs.extend(field_index.live_preload(fs)?);
+        }
+
+        Ok(futs)
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         for field_index in self.field_indexes.values_mut().flatten() {
-            field_index.live_reload(fs, deleted_points, new_points, hw_counter)?;
+            field_index.live_reload(fs, deleted_points, new_points)?;
         }
 
         Ok(())

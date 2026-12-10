@@ -1,7 +1,7 @@
 use std::ops::Deref;
 
-use crate::common::types::PointOffsetType;
 use ahash::AHashSet;
+use crate::common::types::PointOffsetType;
 
 use crate::segment::types::{Condition, FieldCondition, PointIdType, VectorNameBuf};
 
@@ -17,6 +17,7 @@ mod immutable_point_to_values;
 pub mod index_selector;
 pub mod map_index;
 mod memory_reporter;
+pub mod nested_index;
 pub mod null_index;
 pub mod numeric_index;
 mod numeric_point;
@@ -89,6 +90,26 @@ impl CardinalityEstimation {
             min: 0,
             exp: total / 2,
             max: total,
+        }
+    }
+
+    /// Bound `min`, `exp` and `max` by `population`: a filter selects no more
+    /// points than exist. A payload index can count points the id tracker has
+    /// already dropped: append-only deletion tombstones a point and leaves its
+    /// payload and field indexes in place. Scaled down unbounded, such an `exp`
+    /// would stay above a `max` capped at the population.
+    pub fn bounded_by(self, population: usize) -> Self {
+        let Self {
+            primary_clauses,
+            min,
+            exp,
+            max,
+        } = self;
+        Self {
+            primary_clauses,
+            min: min.min(population),
+            exp: exp.min(population),
+            max: max.min(population),
         }
     }
 

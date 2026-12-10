@@ -3,11 +3,11 @@ use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 
 use crate::common::sort_utils::sort_permutation;
+use log::trace;
+use parking_lot::{RwLock, RwLockReadGuard};
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::entry::StorageSegmentEntry;
 use crate::segment::types::SeqNumberType;
-use log::trace;
-use parking_lot::{RwLock, RwLockReadGuard};
 
 use crate::shard::segment_holder::{SegmentHolder, SegmentId};
 
@@ -29,7 +29,26 @@ impl SegmentHolder {
     ///
     /// If there are unsaved changes after flush - detects lowest unsaved change version.
     /// If all changes are saved - returns max version.
+    ///
+    /// Claims everything the segments hold, so only for flushes that cannot run while an update
+    /// operation is being applied. Use [`SegmentHolder::flush_all_up_to`] otherwise.
     pub fn flush_all(&self, mode: FlushMode, force: bool) -> OperationResult<SeqNumberType> {
+        self.flush_all_up_to(mode, force, None)
+    }
+
+    /// [`SegmentHolder::flush_all`], but no segment may claim a version past `up_to`.
+    ///
+    /// `up_to` is the last operation known to be fully applied. The holder read lock does not
+    /// exclude an update operation, so a flush pass can start between the phases of one and
+    /// capture a segment holding only part of it. See [`StorageSegmentEntry::flusher`]. This will
+    /// also flush newer operations than `up_to`, but it won't bump the segment version past
+    /// `up_to`.
+    pub fn flush_all_up_to(
+        &self,
+        mode: FlushMode,
+        force: bool,
+        up_to: Option<SeqNumberType>,
+    ) -> OperationResult<SeqNumberType> {
         let sync = match mode {
             FlushMode::Sync => true,
             FlushMode::Background => false,
@@ -82,10 +101,10 @@ impl SegmentHolder {
             // Cap by pending post-flush actions like the main path below, but leave running them
             // to the next full pass.
             let persisted_version = self.get_max_persisted_version(segment_reads, lock_order);
-            return Ok(match self.pending_post_flush_ack_cap() {
-                Some(ack_cap) => min(persisted_version, ack_cap),
-                None => persisted_version,
-            });
+            return Ok(Self::cap_ack(
+                persisted_version,
+                self.pending_post_flush_ack_cap(),
+            ));
         }
 
         // This lock also prevents multiple parallel sync flushes
@@ -99,8 +118,16 @@ impl SegmentHolder {
         // Capture all flushers first to improve data consistency
         let flushers: Vec<_> = segment_reads
             .iter()
-            .filter_map(|read_segment| read_segment.flusher(force))
+            .filter_map(|read_segment| read_segment.flusher(force, up_to))
             .collect();
+
+        // Copy-on-write dependencies are only satisfied up to what this pass actually persists.
+        // The segments may hold more than that: `up_to` clamps them to the last fully applied
+        // operation, so an edge registered by an operation past it must outlive this pass. Were
+        // it dropped, the next pass would be free to flush the source before the destination,
+        // and a crash in between would leave the move without a durable pre-image to replay.
+        let cleanup_up_to =
+            up_to.map_or(max_applied_version, |up_to| min(max_applied_version, up_to));
 
         if sync {
             for flusher in flushers {
@@ -108,7 +135,7 @@ impl SegmentHolder {
             }
             self.flush_dependency
                 .lock()
-                .retain(|_, _, version| *version > max_applied_version);
+                .retain(|_, _, version| *version > cleanup_up_to);
         } else {
             let flush_dependency = self.flush_dependency.clone();
             *background_flush_lock = Some(
@@ -120,7 +147,7 @@ impl SegmentHolder {
                         }
                         flush_dependency
                             .lock()
-                            .retain(|_, _, version| *version > max_applied_version);
+                            .retain(|_, _, version| *version > cleanup_up_to);
                         Ok(())
                     })
                     .unwrap(),
@@ -139,9 +166,46 @@ impl SegmentHolder {
         // [`SegmentHolder::register_post_flush_action`].
         let persisted_version = self.get_max_persisted_version(segment_reads, lock_order);
         let pending_ack_cap = self.run_ready_post_flush_actions(persisted_version)?;
-        Ok(match pending_ack_cap {
-            Some(ack_cap) => min(persisted_version, ack_cap),
-            None => persisted_version,
+        Ok(Self::cap_ack(persisted_version, pending_ack_cap))
+    }
+
+    /// Flushes a single segment outside `flush_all`, honoring its copy-on-write dependencies.
+    ///
+    /// The flush durably advances `segment` PAST the delete halves of any pending copy-on-write
+    /// moves out of it. Those moves are only replayable while a durable pre-image exists, so
+    /// their destinations must be durable at or beyond the move BEFORE the source flushes: they
+    /// are flushed first, mirroring `flush_all`'s dependency ordering. Destinations absent from
+    /// the holder already left through the optimizer's pinned swap path, which caps the WAL
+    /// acknowledge until they are durable. One hop is enough: destinations are appendable
+    /// segments and never copy-on-write sources themselves.
+    ///
+    /// The caller already holds `segment`'s guard (and must keep holding it across whatever
+    /// the flush pins, e.g. the payload-index build), so the guard is passed in rather than
+    /// re-locked. Destination read guards are taken before entering the flush lock to keep the
+    /// [segment locks -> flush lock] ordering documented on `with_flush_serialized`. Lock order
+    /// within segments also matches `apply_points_to_appendable` (copy-on-write source first,
+    /// then the appendable destination).
+    pub fn flush_segment_with_cow_destinations(
+        &self,
+        segment_id: SegmentId,
+        segment: &dyn StorageSegmentEntry,
+    ) -> OperationResult<()> {
+        let cow_destinations: Vec<_> = self
+            .cow_flush_destinations(segment_id)
+            .into_iter()
+            .filter_map(|destination_id| self.get(destination_id))
+            .map(|destination| destination.get())
+            .collect();
+        let destination_guards: Vec<_> = cow_destinations
+            .iter()
+            .map(|destination| destination.read())
+            .collect();
+        self.with_flush_serialized(|| {
+            for destination in &destination_guards {
+                destination.flush(true)?;
+            }
+            segment.flush(true)?;
+            Ok(())
         })
     }
 
@@ -232,6 +296,21 @@ impl SegmentHolder {
         }
     }
 
+    /// Segment ids holding not-yet-flushed copy-on-write destinations of `segment_id`'s moves.
+    ///
+    /// Every copy-on-write move out of `segment_id` records an edge here (see
+    /// `apply_points_with_conditional_move`). Sorted so callers lock destinations in
+    /// `flush_all`'s in-group order.
+    fn cow_flush_destinations(&self, segment_id: SegmentId) -> Vec<SegmentId> {
+        let flush_dependency = self.flush_dependency.lock();
+        let mut destinations: Vec<SegmentId> = flush_dependency
+            .dependencies_of(&segment_id)
+            .map(|(destination, _version)| *destination)
+            .collect();
+        destinations.sort_unstable();
+        destinations
+    }
+
     /// Calculates the version of the segments that is safe to acknowledge in WAL
     ///
     /// If there are unsaved changes after flush - detects lowest unsaved change version.
@@ -241,7 +320,7 @@ impl SegmentHolder {
         segment_reads: Vec<RwLockReadGuard<'_, dyn StorageSegmentEntry>>,
         lock_order: Vec<SegmentId>,
     ) -> SeqNumberType {
-        // Start with the max_persisted_vesrion at the set overwrite value, which may just be 0
+        // Start with the max_persisted_version at the set overwrite value, which may just be 0
         // Any of the segments we flush may increase this if they have a higher persisted version
         // The overwrite is required to ensure we acknowledge no-op operations in WAL that didn't hit any segment
         //
@@ -283,6 +362,19 @@ impl SegmentHolder {
             );
             max_persisted_version
         }
+    }
+
+    /// Apply every cap on the version a flush pass reports: the pins of the post-flush actions
+    /// that have not run yet (passed in, as the caller may just have run the ready ones).
+    ///
+    /// WAL acknowledge pins are *not* applied here. A flush pass reports what is durable; how much
+    /// of that may be acknowledged in the WAL is decided where the acknowledge happens, by
+    /// `WalAckPins` in the flush worker.
+    fn cap_ack(
+        persisted_version: SeqNumberType,
+        post_flush_ack_cap: Option<SeqNumberType>,
+    ) -> SeqNumberType {
+        post_flush_ack_cap.into_iter().fold(persisted_version, min)
     }
 
     /// Grab the RwLock's for all the given segment IDs.

@@ -18,16 +18,13 @@
 
 use std::path::PathBuf;
 
-use crate::common::condition_checker::{
-    CheckItem, ConditionChecker, Rest, Select, default_check_batched,
-};
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
+use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
 use crate::common::types::PointOffsetType;
 
 use crate::segment::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::index::field_index::{CardinalityEstimation, PrimaryCondition};
-use crate::segment::index::payload_config::StorageType;
+use crate::segment::index::payload_config::{ImmutableLayout, StorageType};
 use crate::segment::telemetry::PayloadIndexTelemetry;
 use crate::segment::types::FieldCondition;
 
@@ -70,7 +67,7 @@ pub trait NullIndexRead {
     /// Whether the index keeps its primary data on disk. Default `false` —
     /// every current variant serves reads from an in-RAM bitmap (the read-only
     /// one materializes it on first use).
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         false
     }
 
@@ -90,9 +87,18 @@ pub trait NullIndexRead {
         files
     }
 
+    /// Files that never change after the index is built.
+    ///
+    /// Default returns [`Self::files`] — correct for immutable and read-only
+    /// variants where every backing file is immutable. Mutable variants
+    /// override this to return an empty list.
+    fn immutable_files(&self) -> Vec<PathBuf> {
+        self.files()
+    }
+
     fn get_storage_type(&self) -> StorageType {
         StorageType::Mmap {
-            is_on_disk: self.is_on_disk(),
+            layout: ImmutableLayout::Heap,
         }
     }
 
@@ -182,11 +188,12 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
     let estimation = if let Some(is_empty) = is_empty {
         if *is_empty {
             let has_values_count = has_values_flags.count_trues()?;
+            // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
             let estimated = total_point_count.saturating_sub(has_values_count);
 
             CardinalityEstimation {
                 min: 0,
-                exp: 2 * estimated / 3, // assuming 1/3 of the points are deleted
+                exp: estimated,
                 max: estimated,
                 primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_empty(
                     key.clone(),
@@ -207,11 +214,12 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
             ))
         } else {
             let is_null_count = is_null_flags.count_trues()?;
+            // Upper bound: may include soft-deleted offsets (index has no deleted bitslice).
             let estimated = total_point_count.saturating_sub(is_null_count);
 
             CardinalityEstimation {
                 min: 0,
-                exp: 2 * estimated / 3, // assuming 1/3 of the points are deleted
+                exp: estimated,
                 max: estimated,
                 primary_clauses: vec![PrimaryCondition::from(FieldCondition::new_is_null(
                     key.clone(),
@@ -229,7 +237,6 @@ pub(super) fn estimate_cardinality<N: NullIndexRead>(
 pub(super) fn condition_checker<'a, N: NullIndexRead>(
     null_index: &'a N,
     condition: &FieldCondition,
-    _hw_acc: HwMeasurementAcc,
 ) -> Option<NullConditionChecker<'a, N>> {
     // Destructure explicitly (no `..`) so a new field added to
     // `FieldCondition` forces this method to be revisited.

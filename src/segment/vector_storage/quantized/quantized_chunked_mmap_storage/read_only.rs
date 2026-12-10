@@ -1,13 +1,10 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
-use crate::common::mmap::{AdviceSetting, MmapFlusher};
+use crate::common::mmap::{AdviceSetting, Flusher};
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{
-    CachedReadFs, Populate, UniversalRead, UniversalReadFs, UserData,
-};
+use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs, UserData};
 
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::vector_storage::VectorOffsetType;
@@ -59,9 +56,9 @@ impl<S: UniversalRead> QuantizedChunkedStorageRead<S> {
         self.data.clear_cache()
     }
 
-    /// Concatenated records `[index, index + count)` in one contiguous read.
-    /// `None` if out of bounds or the range straddles a chunk boundary
-    /// (read-only counterpart of [`super::QuantizedChunkedStorage::get_many`]).
+    /// Concatenated records `[index, index + count)`, copied when the range
+    /// straddles a chunk boundary. `None` if out of bounds (read-only
+    /// counterpart of [`super::QuantizedChunkedStorage::get_many`]).
     pub fn get_many<P: AccessPattern>(
         &self,
         index: PointOffsetType,
@@ -72,14 +69,43 @@ impl<S: UniversalRead> QuantizedChunkedStorageRead<S> {
 
     /// Batched counterpart of [`Self::get_many`]: invoke `callback` with the
     /// concatenated records of each `(user_data, start, count)` range, batching
-    /// the underlying reads. Like [`Self::get_many`], a range must not straddle
-    /// a chunk boundary.
+    /// the underlying reads.
     pub fn for_each_many<P: AccessPattern, U: UserData>(
         &self,
         ranges: impl Iterator<Item = (U, PointOffsetType, u32)>,
         callback: impl FnMut(U, Cow<'_, [u8]>) -> OperationResult<()>,
     ) -> OperationResult<()> {
         self.data.for_each_vector::<P, _>(ranges, callback)
+    }
+}
+
+impl<S: UniversalRead> crate::quantization::EncodedStorageWrite for QuantizedChunkedStorageRead<S> {
+    fn upsert_vector(&mut self, _id: PointOffsetType, _vector: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Cannot upsert vector in read-only chunked storage",
+        ))
+    }
+
+    fn is_in_ram_or_mmap() -> bool {
+        S::kind().is_in_ram_or_mmap()
+    }
+
+    fn is_cold(&self) -> bool {
+        self.data.is_cold()
+    }
+
+    fn vectors_count(&self) -> usize {
+        self.data.len()
+    }
+
+    fn flusher(&self) -> Flusher {
+        // Read-only storage is never dirty.
+        Box::new(|| Ok(()))
+    }
+
+    fn heap_size_bytes(&self) -> usize {
+        self.data.heap_size_bytes()
     }
 }
 
@@ -96,7 +122,7 @@ impl<S: UniversalRead> crate::quantization::EncodedStorage for QuantizedChunkedS
         &self,
         offsets: &[PointOffsetType],
         mut callback: impl FnMut(usize, Cow<'_, [u8]>),
-    ) {
+    ) -> std::io::Result<()> {
         let offsets = offsets
             .iter()
             .enumerate()
@@ -107,36 +133,21 @@ impl<S: UniversalRead> crate::quantization::EncodedStorage for QuantizedChunkedS
                 callback(index, vector);
                 Ok(())
             })
-            .expect("vectors read");
+            .map_err(std::io::Error::other)
     }
 
-    fn upsert_vector(
-        &mut self,
-        _id: PointOffsetType,
-        _vector: &[u8],
-        _hw_counter: &HardwareCounterCell,
+    fn for_each_run(
+        &self,
+        offsets: &[PointOffsetType],
+        mut callback: impl FnMut(usize, usize, Cow<'_, [u8]>),
     ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Cannot upsert vector in read-only chunked storage",
-        ))
-    }
-
-    fn is_in_ram_or_mmap() -> bool {
-        S::kind().is_in_ram_or_mmap()
-    }
-
-    fn is_on_disk(&self) -> bool {
-        self.data.is_on_disk()
-    }
-
-    fn vectors_count(&self) -> usize {
-        self.data.len()
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        // Read-only storage is never dirty.
-        Box::new(|| Ok(()))
+        for run in crate::quantization::encoded_storage::consecutive_runs(offsets) {
+            let bytes = self
+                .get_many::<Random>(run.start, run.len)
+                .ok_or_else(|| run.unreadable())?;
+            callback(run.first, run.len, bytes);
+        }
+        Ok(())
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -146,8 +157,36 @@ impl<S: UniversalRead> crate::quantization::EncodedStorage for QuantizedChunkedS
     fn immutable_files(&self) -> Vec<PathBuf> {
         self.data.immutable_files()
     }
+}
 
-    fn heap_size_bytes(&self) -> usize {
-        self.data.heap_size_bytes()
+#[cfg(test)]
+mod tests {
+    use crate::common::universal_io::{MmapFile, MmapFs};
+    use crate::quantization::{EncodedStorage, EncodedStorageBuilder};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::segment::vector_storage::quantized::quantized_chunked_mmap_storage::QuantizedChunkedStorageBuilder;
+
+    const VECTOR_SIZE: usize = 16;
+    const COUNT: PointOffsetType = 32;
+
+    #[test]
+    fn reads_past_the_stored_vectors_fail() {
+        let dir = TempDir::with_prefix("quantized_chunked_read").unwrap();
+        let mut builder =
+            QuantizedChunkedStorageBuilder::<MmapFile>::new(MmapFs, dir.path(), VECTOR_SIZE, false)
+                .unwrap();
+        for id in 0..COUNT {
+            builder.push_vector_data(&[id as u8; VECTOR_SIZE]).unwrap();
+        }
+        drop(builder.build().unwrap());
+
+        let storage =
+            QuantizedChunkedStorageRead::<MmapFile>::open(&MmapFs, dir.path(), VECTOR_SIZE)
+                .unwrap();
+        let ids = [0, COUNT + 4];
+        assert!(storage.for_each_batch(&ids, |_, _| {}).is_err());
+        assert!(storage.for_each_run(&ids, |_, _, _| {}).is_err());
     }
 }

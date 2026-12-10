@@ -3,11 +3,13 @@ use std::cmp::max;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::common::ambient;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::bitvec::{BitVec, DeletedBitVec};
-use crate::common::counter::conditioned_counter::ConditionedCounter;
 use crate::common::ext::ResultOptionExt;
 use crate::common::generic_consts::Random;
 use crate::common::mmap::{AdviceSetting, create_and_ensure_length, open_write_mmap};
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
     self, CachedReadFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult, UniversalRead,
@@ -177,16 +179,9 @@ where
         Ok(())
     }
 
-    pub fn preopen(
-        fs: &impl CachedReadFs<File = S>,
-        dir: &Path,
-        populate: Populate,
-    ) -> OperationResult<()> {
+    pub fn preopen(fs: &impl CachedReadFs<File = S>, dir: &Path, populate: Populate) {
         let file_name = dir.join(POINT_TO_VALUES_PATH);
-
-        fs.schedule_prefetch(&file_name, Some(Self::open_options(populate)), None)?;
-
-        Ok(())
+        fs.schedule_open(&file_name, Some(Self::open_options(populate)), None);
     }
 
     pub fn open(
@@ -228,9 +223,8 @@ where
         &self,
         point_id: PointOffsetType,
         check_fn: impl Fn(&T) -> bool,
-        hw_counter: &ConditionedCounter,
     ) -> OperationResult<bool> {
-        let Some(mut values_iter) = self.values_iter(point_id, *hw_counter)? else {
+        let Some(mut values_iter) = self.values_iter(point_id)? else {
             return Ok(false);
         };
 
@@ -246,26 +240,22 @@ where
     pub fn values_iter(
         &self,
         point_id: PointOffsetType,
-        hw_counter: ConditionedCounter, // TODO: make it by reference
     ) -> OperationResult<Option<ValuesIter<'_, T>>> {
-        let hw_cell = hw_counter.payload_index_io_read_counter();
-
         // first, get range of values for point
-        let Some(bytes_range) = self.get_bytes_range(point_id)?.map(|range| {
+        let Some((bytes_range, count)) = self.get_bytes_range(point_id)?.map(|(range, count)| {
             let range = universal_io::ReadRange {
                 byte_offset: range.start,
                 length: range.end - range.start,
             };
             // Measure IO overhead of `self.get_bytes_range()` and the length of the values
-            hw_cell.incr_delta(MMAP_PTV_ACCESS_OVERHEAD + range.length as usize);
+            HwMetric::PayloadIndexIoRead.bump(MMAP_PTV_ACCESS_OVERHEAD + range.length as usize);
 
-            range
+            (range, count)
         }) else {
             return Ok(None);
         };
 
         let bytes = self.store.read(bytes_range, Random)?;
-        let count = self.get_values_count(point_id)?.unwrap_or(0);
 
         let iter = ValuesIter::new(bytes, count);
 
@@ -279,11 +269,8 @@ where
         &self,
         items: impl Iterator<Item = (U, PointOffsetType)>,
         deleted: &DeletedBitVec,
-        hw_counter: ConditionedCounter,
         mut f: impl FnMut(U, ValuesIter<'_, T>),
     ) -> OperationResult<()> {
-        let hw_cell = hw_counter.payload_index_io_read_counter();
-
         let points_count = self.header.points_count as PointOffsetType;
         let ranges_start = self.header.ranges_start;
         let file_len = self.store.len::<u8>()?;
@@ -313,7 +300,7 @@ where
 
                 // Mirror `values_iter`: account the per-point access overhead
                 // plus the length of the values.
-                hw_cell.incr_delta(MMAP_PTV_ACCESS_OVERHEAD + length as usize);
+                HwMetric::PayloadIndexIoRead.bump(MMAP_PTV_ACCESS_OVERHEAD + length as usize);
 
                 // Note: if `count == 0`, we'd better call `f` right away, but
                 // `f` is already mut-borrowed in the iterator above. So,
@@ -373,8 +360,12 @@ where
         }
     }
 
-    fn get_bytes_range(&self, point_id: PointOffsetType) -> OperationResult<Option<Range<u64>>> {
-        let Some(start) = self.get_range(point_id).map_some(|range| range.start)? else {
+    /// Byte range of the values of `point_id`, along with the number of values in it.
+    fn get_bytes_range(
+        &self,
+        point_id: PointOffsetType,
+    ) -> OperationResult<Option<(Range<u64>, usize)>> {
+        let Some(MmapRange { start, count }) = self.get_range(point_id)? else {
             return Ok(None);
         };
 
@@ -387,7 +378,7 @@ where
             }
         };
 
-        Ok(Some(start..end))
+        Ok(Some((start..end, count as usize)))
     }
 
     /// Populate all pages in the mmap.
@@ -416,17 +407,17 @@ where
     ) -> OperationResult<()> {
         // Report deleted points with values too.
         let blank_bitmask = DeletedBitVec::new(BitVec::repeat(false, self.len()));
-        // TODO: Propagate counter upwards
-        self.values_iter_batch(
-            (0..self.len() as PointOffsetType).map(|point_id| (point_id, point_id)),
-            &blank_bitmask,
-            ConditionedCounter::never(),
-            |point_id, values| {
-                if values.count > 0 {
-                    f(point_id, values);
-                }
-            },
-        )
+        ambient::unmeasured(reason("TODO: Propagate counter upwards"), || {
+            self.values_iter_batch(
+                (0..self.len() as PointOffsetType).map(|point_id| (point_id, point_id)),
+                &blank_bitmask,
+                |point_id, values| {
+                    if values.count > 0 {
+                        f(point_id, values);
+                    }
+                },
+            )
+        })
     }
 }
 
@@ -564,8 +555,7 @@ mod tests {
 
         // Roundtrip check
         for (idx, values) in values.iter().enumerate() {
-            let v = ppv
-                .values_iter(idx as PointOffsetType, ConditionedCounter::never())
+            let v = ambient::test(|| ppv.values_iter(idx as PointOffsetType))
                 .unwrap()
                 .unwrap()
                 .map(Cow::into_owned)
@@ -589,12 +579,13 @@ mod tests {
 
             // Run `values_iter_batch` and store its results into
             let mut reported = Vec::new();
-            ppv.values_iter_batch(
-                (0..values.len()).chain([large_id]).map(|id| (id, id as _)),
-                &deleted,
-                ConditionedCounter::never(),
-                |id, vals| reported.push((id, vals.map(Cow::into_owned).collect_vec())),
-            )
+            ambient::test(|| {
+                ppv.values_iter_batch(
+                    (0..values.len()).chain([large_id]).map(|id| (id, id as _)),
+                    &deleted,
+                    |id, vals| reported.push((id, vals.map(Cow::into_owned).collect_vec())),
+                )
+            })
             .unwrap();
             reported.sort_unstable_by_key(|&(id, _)| id);
 

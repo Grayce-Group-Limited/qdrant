@@ -1,3 +1,6 @@
+mod async_io;
+#[cfg(unix)]
+mod memory_stats;
 mod pipeline;
 
 use std::borrow::Cow;
@@ -11,17 +14,19 @@ use memmap2::MmapRaw;
 use parking_lot::Mutex;
 
 use self::pipeline::MmapReadPipeline;
-use super::traits::{UniversalReadFileOps, UniversalReadFs, UniversalWriteFileOps};
+use super::traits::{UniversalReadFs, UniversalWriteFs};
 use super::*;
 use crate::common::ext::aligned_vec::ACow;
-use crate::common::generic_consts::AccessPattern;
+use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::mmap::{Advice, AdviceSetting, MULTI_MMAP_IS_SUPPORTED, Madviseable as _};
 
 /// Filesystem handle for local mmap-backed files. Stateless.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MmapFs;
 
-impl UniversalReadFileOps for MmapFs {
+impl UniversalReadFs for MmapFs {
+    type File = MmapFile;
+    type OpenExtra = ();
     type ContextConfig = ();
 
     fn from_context(_: ()) -> UioResult<Self> {
@@ -35,9 +40,18 @@ impl UniversalReadFileOps for MmapFs {
     fn exists(&self, path: &Path) -> UioResult<bool> {
         fs_err::exists(path).map_err(UniversalIoError::from)
     }
+
+    fn open(
+        &self,
+        path: impl AsRef<Path>,
+        options: OpenOptions,
+        _extra: (),
+    ) -> UioResult<MmapFile> {
+        MmapFile::open_inner(path, options)
+    }
 }
 
-impl UniversalWriteFileOps for MmapFs {
+impl UniversalWriteFs for MmapFs {
     type AppendFile = MmapFile;
 
     fn create(&self, path: &Path, expected_length: usize) -> UioResult<()> {
@@ -64,20 +78,6 @@ impl UniversalWriteFileOps for MmapFs {
     /// appends through a dedicated `O_APPEND` fd of its own.
     fn open_append(&self, path: impl AsRef<Path>, options: OpenOptions) -> UioResult<MmapFile> {
         MmapFile::open_inner(path, options.for_append())
-    }
-}
-
-impl UniversalReadFs for MmapFs {
-    type File = MmapFile;
-    type OpenExtra = ();
-
-    fn open(
-        &self,
-        path: impl AsRef<Path>,
-        options: OpenOptions,
-        _extra: (),
-    ) -> UioResult<MmapFile> {
-        MmapFile::open_inner(path, options)
     }
 }
 
@@ -180,7 +180,7 @@ impl UniversalRead for MmapFile {
         Self: 'a,
         U: UserData;
 
-    fn reopen(&mut self) -> UioResult<()> {
+    fn live_reload(&mut self) -> UioResult<()> {
         let old_len = self.len as u64;
         let new_len = fs_err::File::open(self.path())
             .map_err(|err| UniversalIoError::extract_not_found(err, self.path()))?
@@ -254,6 +254,22 @@ impl UniversalRead for MmapFile {
         false
     }
 
+    fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
+        if self.populate {
+            // Already in RAM
+            return;
+        }
+        if !crate::common::mmap::advice::thread_faulted().unwrap_or(false) {
+            return;
+        }
+        let bytes = self.as_bytes::<Random>();
+        for range in byte_ranges {
+            if let Ok(region) = read_bytes(bytes, range) {
+                crate::common::mmap::advice::will_need(region);
+            }
+        }
+    }
+
     fn clear_ram_cache(&self) -> UioResult<()> {
         // `MADV_PAGEOUT` skips pages with more than one page-table reference,
         // `POSIX_FADV_DONTNEED` skips pages with any: with `need_sequential`'s two
@@ -278,6 +294,7 @@ impl UniversalRead for MmapFile {
         UniversalKind::Mmap
     }
 }
+
 impl UniversalWrite for MmapFile {
     fn write<T: bytemuck::Pod>(&mut self, byte_offset: ByteOffset, items: &[T]) -> UioResult<()> {
         let mmap = self.as_bytes_mut();
@@ -373,7 +390,7 @@ impl MmapFile {
     /// Grow the mapping to `new_len` without consulting the filesystem: the
     /// caller already knows the file's new length (an append it just made,
     /// or a `set_len` it just issued), so the `open`+`fstat`+`close` of a
-    /// full [`reopen`](UniversalRead::reopen) is skipped. Unlike a reopen,
+    /// full [`live_reload`](UniversalRead::live_reload) is skipped. Unlike a reopen,
     /// the non-Linux re-mmap never re-populates: growth is mapping
     /// maintenance, and re-faulting the whole file would make each append
     /// O(file size) for handles opened with [`Populate::Blocking`].
@@ -573,22 +590,7 @@ impl MmapFile {
     /// ensuring all measurements go through the same mmap path.
     #[cfg(unix)]
     pub fn probe_memory_stats(path: impl AsRef<Path>) -> std::io::Result<(u64, u64)> {
-        let fs = MmapFs;
-        let file = fs
-            .open(
-                path,
-                OpenOptions {
-                    writeable: false,
-                    need_sequential: false,
-                    populate: Populate::No,
-                    advice: AdviceSetting::Advice(Advice::Normal),
-                },
-                (),
-            )
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let disk_bytes = file.disk_bytes()?;
-        let resident_bytes = file.resident_bytes()?;
-        Ok((disk_bytes, resident_bytes))
+        memory_stats::probe_memory_stats(path)
     }
 }
 

@@ -1,23 +1,30 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalReadFs};
 
 use super::ReadOnlyImmutableTurboVectorStorage;
 use crate::segment::common::live_reload::LiveReload;
 use crate::segment::common::operation_error::OperationResult;
+use crate::segment::vector_storage::turbo::turbo_vectors::TurboVectorBlob;
 
-impl<S: UniversalRead> LiveReload for ReadOnlyImmutableTurboVectorStorage<S> {
-    type Fs = S::Fs;
+impl<B: TurboVectorBlob> LiveReload for ReadOnlyImmutableTurboVectorStorage<B> {
+    type File = B::File;
+
+    fn live_preload<Fs: CachedReadFs<File = B::File>>(
+        &self,
+        _fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        // No new data to fetch, deletions are applied directly from arguments
+        Ok(Vec::new())
+    }
 
     /// Vector data is immutable, so only the in-memory deletion flags are patched
     /// from the authoritative `deleted_points`; `fs` and `new_points` are unused.
-    fn live_reload(
+    fn live_reload<Fs: UniversalReadFs<File = B::File>>(
         &mut self,
-        _fs: &S::Fs,
+        _fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         _new_points: &SortedSlice<'_, PointOffsetType>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         self.deleted.insert_all(deleted_points);
         Ok(())

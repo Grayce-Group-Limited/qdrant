@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use ahash::AHashSet;
 use crate::common::generic_consts::Random;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{ReadRange, UioResult, UniversalRead};
-use ahash::AHashSet;
 
 use super::super::on_disk_geo_index::OnDiskGeoIndex;
 use super::{Counts, DELETED_SENTINEL, ImmutableGeoIndex};
@@ -12,7 +12,7 @@ use crate::segment::common::Flusher;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::index::field_index::geo_hash::{GeoHash, encode_max_precision};
 use crate::segment::index::field_index::immutable_point_to_values::ImmutablePointToValues;
-use crate::segment::index::payload_config::StorageType;
+use crate::segment::index::payload_config::{ImmutableLayout, StorageType};
 use crate::segment::types::GeoPoint;
 
 impl<S: UniversalRead> ImmutableGeoIndex<S> {
@@ -318,7 +318,9 @@ impl<S: UniversalRead> ImmutableGeoIndex<S> {
     }
 
     pub fn storage_type(&self) -> StorageType {
-        StorageType::Mmap { is_on_disk: false }
+        StorageType::Mmap {
+            layout: ImmutableLayout::Heap,
+        }
     }
 
     /// Approximate RAM usage in bytes (cached at construction).

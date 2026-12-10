@@ -1,11 +1,9 @@
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalRead;
 
 use super::super::read_ops::{self, NullIndexRead};
 use super::ReadOnlyNullIndex;
-use crate::segment::common::flags::read_only_roaring_flags::ReadOnlyRoaringFlags;
+use crate::segment::common::flags::read_only_flags::ReadOnlyFlags;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::UniversalReadExt;
 use crate::segment::index::condition_checker::ConditionCheckerEnum;
@@ -15,7 +13,7 @@ use crate::segment::index::field_index::{
 use crate::segment::types::{FieldCondition, PayloadKeyType};
 
 impl<S: UniversalRead> NullIndexRead for ReadOnlyNullIndex<S> {
-    type Flags = ReadOnlyRoaringFlags<S>;
+    type Flags = ReadOnlyFlags<S>;
 
     fn has_values_flags(&self) -> &Self::Flags {
         &self.storage.has_values_flags
@@ -42,7 +40,6 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyNullIndex<S> {
     fn filter<'a>(
         &'a self,
         condition: &'a FieldCondition,
-        _hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
         read_ops::filter(self, condition)
     }
@@ -50,7 +47,6 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyNullIndex<S> {
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<CardinalityEstimation>> {
         read_ops::estimate_cardinality(self, condition)
     }
@@ -68,8 +64,7 @@ impl<S: UniversalReadExt> PayloadFieldIndexRead for ReadOnlyNullIndex<S> {
     fn condition_checker<'a>(
         &'a self,
         condition: &FieldCondition,
-        hw_acc: HwMeasurementAcc,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(read_ops::condition_checker(self, condition, hw_acc).map(S::condition_checker_null))
+        Ok(read_ops::condition_checker(self, condition).map(S::condition_checker_null))
     }
 }

@@ -1,43 +1,48 @@
-//! [`Reopen`] the local mirror after the (append-only) remote has grown,
+//! [`live_reload`] the local mirror after the (append-only) remote has grown,
 //! either in one blocking step or split into a schedule and an apply phase
-//! ([`schedule_reopen`]).
+//! ([`live_preload`]).
 //!
-//! [`reopen`]: crate::universal_io::UniversalRead::reopen
-//! [`schedule_reopen`]: crate::universal_io::UniversalRead::schedule_reopen
+//! [`live_reload`]: crate::universal_io::UniversalRead::live_reload
+//! [`live_preload`]: crate::universal_io::UniversalRead::live_preload
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
 
-use super::{DiskCache, ScheduledReopen, State};
+use aligned_vec::{AVec, RuntimeAlign};
+use futures::FutureExt;
+
+use super::{DiskCache, ScheduledReopen, SharedFetch, State};
 use crate::common::generic_consts::Sequential;
 use crate::common::universal_io::cached_fs::FileInfo;
 use crate::common::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNMENT;
-use crate::common::universal_io::simple_disk_cache::{DiskCacheRemote, block_aligned_fetch};
-use crate::common::universal_io::{
-    OwnedPipeline, Populate, UioResult, UniversalIoError, UniversalRead,
+use crate::common::universal_io::simple_disk_cache::{
+    BLOCK_SIZE, DiskCacheRemote, block_aligned_fetch, to_block_range,
 };
+use crate::common::universal_io::{ChunkSink, Populate, UioResult, UniversalIoError, UniversalRead};
 
 impl<R> DiskCache<R>
 where
     R: DiskCacheRemote,
 {
-    /// Body of [`UniversalRead::reopen`](crate::universal_io::UniversalRead::reopen).
+    /// Body of [`UniversalRead::live_reload`](crate::universal_io::UniversalRead::live_reload).
     pub(super) fn reopen_impl(&mut self) -> UioResult<()> {
-        if self.resolve_pending_reopen()? {
+        if self.resolve_pending_reload()? {
             return Ok(());
         }
 
-        // If not previously done, schedule and wait blockingly
-        self.schedule_reopen_with_len(None)?;
-        self.resolve_pending_reopen()?;
+        // If not previously done, schedule and wait blockingly. A failed fetch
+        // is reported by the apply, which owns its error.
+        let _ = futures::executor::block_on(self.live_preload_with_len(None)?);
+        self.resolve_pending_reload()?;
 
         Ok(())
     }
 
-    // Apply whatever `schedule_reopen` staged, if anything.
+    // Apply whatever `live_preload` staged, if anything.
     //
     // Returns `true` if a pending reopen was resolved, `false` otherwise.
-    fn resolve_pending_reopen(&mut self) -> UioResult<bool> {
+    fn resolve_pending_reload(&mut self) -> UioResult<bool> {
         let State::Ready {
             remote,
             local,
@@ -47,144 +52,299 @@ where
             return Ok(false);
         };
 
-        match std::mem::replace(scheduled_reopen, ScheduledReopen::No) {
-            // Nothing staged
-            ScheduledReopen::No => Ok(false),
-            ScheduledReopen::Resize { target_len } => {
-                // reopen remote, so we can read up to the new length.
-                remote.reopen()?;
-
-                local.resize(&self.local_path, target_len)?;
-
-                Ok(true)
-            }
-            ScheduledReopen::Tail {
-                mut pipeline,
-                target_len,
-            } => {
-                let fetched = pipeline.wait()?;
-
-                // resize only after pipeline.wait() returns Ok
-                local.resize(&self.local_path, target_len)?;
-
-                match fetched {
-                    Some((blocks_range, bytes)) if !bytes.is_empty() => {
-                        // SAFETY: `bytes` covers `blocks_range` exactly
-                        // (clamped to EOF)
-                        unsafe { local.write_mmap_bytes(&bytes, blocks_range) }
-                    }
-                    // Nothing landed: the resize still makes the length visible,
-                    // and the new blocks fault in on demand.
-                    Some(_) | None => {}
-                }
-
-                // replace remote with the one from the owned pipeline
-                *remote = pipeline.into_inner();
-
-                Ok(true)
-            }
-        }
-    }
-
-    pub(super) fn schedule_reopen_impl<F: FnOnce(&Path) -> Option<FileInfo>>(
-        &mut self,
-        get_file_info: F,
-    ) -> UioResult<()> {
-        let Some(file_info) = get_file_info(&self.remote_path) else {
-            return Err(UniversalIoError::NotFound {
-                path: self.remote_path.clone(),
-            });
+        let Some(scheduled_reopen) = scheduled_reopen.take() else {
+            // There isn't anything scheduled.
+            return Ok(false);
         };
 
-        self.schedule_reopen_with_len(Some(file_info.size))
+        // Handle the scheduled reopen.
+        match scheduled_reopen {
+            // It was staged without changes.
+            ScheduledReopen::Unchanged => {}
+            ScheduledReopen::Resize { target_len } => {
+                // reopen remote, so we can read up to the new length.
+                remote.live_reload()?;
+
+                local.resize(&self.local_path, target_len)?;
+            }
+            ScheduledReopen::Tail {
+                future,
+                mut data,
+                blocks_range,
+                target_len,
+            } => {
+                let (new_remote, fetched) = match data.try_recv() {
+                    Ok(Some(res)) => res?,
+                    Ok(None) => {
+                        let _ = futures::executor::block_on(future);
+                        data.try_recv()
+                            .expect("sender is never dropped before sending")
+                            .expect("data should be available, and no other consumer exists")?
+                    }
+                    Err(_) => panic!("sender is never dropped before sending"),
+                };
+
+                // resize only after the fetch succeeded
+                local.resize(&self.local_path, target_len)?;
+
+                if !fetched.is_empty() {
+                    // SAFETY: `fetched` covers `blocks_range` exactly
+                    // (clamped to EOF)
+                    unsafe { local.write_mmap_bytes(&fetched, blocks_range) }
+                }
+
+                // replace remote with the one that fetched the tail
+                *remote = new_remote;
+            }
+            ScheduledReopen::UnboundedTail {
+                future,
+                mut data,
+                from,
+            } => {
+                let (new_remote, total_len, fetched) = match data.try_recv() {
+                    Ok(Some(res)) => res?,
+                    Ok(None) => {
+                        let _ = futures::executor::block_on(future);
+                        data.try_recv()
+                            .expect("sender is never dropped before sending")
+                            .expect("data should be available, and no other consumer exists")?
+                    }
+                    Err(_) => panic!("sender is never dropped before sending"),
+                };
+
+                let local_len = local.mmap().len::<u8>()?;
+                check_not_shrunk(local_len, total_len)?;
+
+                // Resize only after the fetch succeeded
+                local.resize(&self.local_path, total_len)?;
+
+                if !fetched.is_empty() {
+                    let blocks_range = to_block_range(from..total_len);
+                    // SAFETY: `fetched` covers `blocks_range` exactly
+                    // (clamped to EOF)
+                    unsafe { local.write_mmap_bytes(&fetched, blocks_range) }
+                }
+
+                // replace remote with the one that fetched the tail
+                *remote = new_remote;
+            }
+        }
+
+        Ok(true)
     }
 
-    /// Body of [`UniversalRead::schedule_reopen`].
+    pub(super) fn live_preload_impl<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
+        get_file_info: F,
+    ) -> UioResult<SharedFetch> {
+        let file_info = get_file_info(&self.remote_path);
+        let fut = self.live_preload_with_len(file_info.as_ref().map(|info| info.size))?;
+        if let Some(file_info) = file_info {
+            self.set_etag(file_info.etag);
+        }
+        Ok(fut)
+    }
+
+    /// Body of [`UniversalRead::live_preload`].
     ///
     /// Records what the next [`reopen_impl`](Self::reopen_impl) must do and,
     /// for populated files, puts the tail fetch in flight — without waiting on
     /// it and without touching the mirror, so readers see no change until the
     /// apply.
     ///
-    /// [`UniversalRead::schedule_reopen`]: crate::universal_io::UniversalRead::schedule_reopen
-    pub(super) fn schedule_reopen_with_len(&mut self, known_len: Option<u64>) -> UioResult<()> {
+    /// [`UniversalRead::live_preload`]: crate::universal_io::UniversalRead::live_preload
+    pub(super) fn live_preload_with_len(&self, known_len: Option<u64>) -> UioResult<SharedFetch> {
         // Wait for scheduled prefill, if any.
         //
         // warn: this will do a length request if uninit, but when using a
         // cached fs to create the file it should never be uninit.
         self.init_state()?;
 
+        let mut state = self.state.lock();
         let State::Ready {
             remote,
             local,
             scheduled_reopen,
-        } = self.state.get_mut()
+        } = &mut *state
         else {
             unreachable!("init_state drives state to Ready");
         };
 
         let local_len = local.mmap().len::<u8>()?;
 
-        // If we don't have a known length, reopen the remote to tell the new length.
-        let remote_len = match known_len {
-            Some(known_len) => known_len,
-            None => {
-                remote.reopen()?;
-                remote.len::<u8>()?
+        // Already staged for this request: reuse the staged signal so callers
+        // still observe its completion. A failed fetch is staged anew.
+        if let Some(scheduled) = scheduled_reopen.as_ref()
+            && !scheduled.has_failed()
+        {
+            let already_staged = match (scheduled, known_len) {
+                (_, Some(len)) => scheduled.target_len() == Some(len),
+                (ScheduledReopen::UnboundedTail { .. }, None) => true,
+                _ => false,
+            };
+            if already_staged {
+                return Ok(scheduled.future());
             }
-        };
-
-        // Reject operation if we find a smaller remote.
-        if remote_len < local_len {
-            return Err(UniversalIoError::Io(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                format!(
-                    "Reopen encountered a smaller file than expected; old_len: {local_len}, new_len: {remote_len}"
-                ),
-            )));
         }
 
-        // Check if length has grown
-        if scheduled_reopen.target_len() == Some(remote_len) || remote_len == local_len {
-            return Ok(());
-        }
-
-        let new_scheduled_reopen = match self.open_options.populate {
-            Populate::Blocking | Populate::PreferBackground => {
-                // Schedule the read of the new tail blocks.
-                let (blocks_range, byte_range) =
-                    block_aligned_fetch(local_len..remote_len, remote_len)
-                        .expect("the byte range is non-empty");
-
-                // Fresh handle: the staged fetch must not share a mapping with
-                // the held remote, which later reopens would remap.
-                let new_remote = self.open_remote()?;
-                let mut pipeline = OwnedPipeline::new(new_remote)?;
-                // FIXME: check can_schedule in a loop?
-                pipeline.schedule::<Sequential>(blocks_range, byte_range, REMOTE_READ_ALIGNMENT)?;
-
-                ScheduledReopen::Tail {
-                    pipeline,
-                    target_len: remote_len,
+        match self.open_options.populate {
+            Populate::Blocking | Populate::PreferBackground => match known_len {
+                Some(remote_len) => {
+                    check_not_shrunk(local_len, remote_len)?;
+                    if remote_len == local_len {
+                        *scheduled_reopen = Some(ScheduledReopen::Unchanged);
+                        Ok(async { Ok(()) }.boxed().shared())
+                    } else {
+                        self.schedule_bounded_tail(scheduled_reopen, local_len, remote_len)
+                    }
                 }
-            }
-            // No prefetch for lazy population
-            Populate::Auto | Populate::No | Populate::Partial(_) => ScheduledReopen::Resize {
-                target_len: remote_len,
+                None => self.schedule_unbounded_tail(scheduled_reopen, local_len),
             },
+            Populate::Auto | Populate::No | Populate::Partial(_) => {
+                let remote_len = match known_len {
+                    Some(known_len) => known_len,
+                    None => {
+                        remote.live_reload()?;
+                        remote.len::<u8>()?
+                    }
+                };
+
+                check_not_shrunk(local_len, remote_len)?;
+
+                *scheduled_reopen = Some(if remote_len == local_len {
+                    ScheduledReopen::Unchanged
+                } else {
+                    ScheduledReopen::Resize {
+                        target_len: remote_len,
+                    }
+                });
+
+                Ok(async { Ok(()) }.boxed().shared())
+            }
+        }
+    }
+
+    fn schedule_bounded_tail(
+        &self,
+        scheduled_reopen: &mut Option<ScheduledReopen<R>>,
+        local_len: u64,
+        remote_len: u64,
+    ) -> UioResult<SharedFetch> {
+        let (blocks_range, byte_range) = block_aligned_fetch(local_len..remote_len, remote_len)
+            .expect("the byte range is non-empty");
+
+        let new_remote = self.open_remote()?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let future = {
+            async move {
+                let fetch = || async {
+                    Ok(new_remote
+                        .read_bytes_async(byte_range, Sequential, REMOTE_READ_ALIGNMENT)
+                        .await?
+                        .into_owned(REMOTE_READ_ALIGNMENT))
+                };
+                let result = fetch().await.map(|fetched| (new_remote, fetched));
+                let outcome = fetch_outcome(&result);
+                tx.send(result).ok();
+                outcome
+            }
+            .boxed()
+            .shared()
         };
 
-        // Re-borrow the state: `open_remote` above needs `&self`.
-        let State::Ready {
-            remote: _,
-            local: _,
-            scheduled_reopen,
-        } = self.state.get_mut()
-        else {
-            unreachable!("state was Ready above");
+        *scheduled_reopen = Some(ScheduledReopen::Tail {
+            target_len: remote_len,
+            future: future.clone(),
+            data: rx,
+            blocks_range,
+        });
+
+        Ok(future)
+    }
+
+    fn schedule_unbounded_tail(
+        &self,
+        scheduled_reopen: &mut Option<ScheduledReopen<R>>,
+        local_len: u64,
+    ) -> UioResult<SharedFetch> {
+        let from = (local_len / BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+
+        let new_remote = self.open_remote()?;
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let future = {
+            async move {
+                let fetch = || async {
+                    let collector = new_remote
+                        .read_from_into_async(from, move |total_len| {
+                            let tail_len = (total_len.saturating_sub(from)) as usize;
+                            let mut buffer = AVec::new(REMOTE_READ_ALIGNMENT);
+                            buffer.resize(tail_len, 0);
+                            Ok(TailCollector {
+                                from,
+                                total_len,
+                                buffer,
+                            })
+                        })
+                        .await?;
+                    Ok((new_remote, collector.total_len, collector.buffer))
+                };
+                let result = fetch().await;
+                let outcome = fetch_outcome(&result);
+                tx.send(result).ok();
+                outcome
+            }
+            .boxed()
+            .shared()
         };
-        *scheduled_reopen = new_scheduled_reopen;
+
+        *scheduled_reopen = Some(ScheduledReopen::UnboundedTail {
+            future: future.clone(),
+            data: rx,
+            from,
+        });
+
+        Ok(future)
+    }
+}
+
+/// What a staged fetch reports to its waiters; the owned result goes to the apply.
+fn fetch_outcome<T>(result: &UioResult<T>) -> Result<(), Arc<UniversalIoError>> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(err) => Err(Arc::new(err.duplicate())),
+    }
+}
+
+struct TailCollector {
+    from: u64,
+    total_len: u64,
+    buffer: AVec<u8, RuntimeAlign>,
+}
+
+impl ChunkSink for TailCollector {
+    fn write_chunk(&mut self, offset: u64, bytes: &[u8]) -> UioResult<()> {
+        let Some(dst_start) = offset.checked_sub(self.from) else {
+            return Ok(());
+        };
+        let dst_start = dst_start as usize;
+        let dst_end = dst_start + bytes.len();
+
+        if dst_end <= self.buffer.len() {
+            self.buffer[dst_start..dst_end].copy_from_slice(bytes);
+        }
 
         Ok(())
     }
+}
+
+fn check_not_shrunk(local_len: u64, new_len: u64) -> UioResult<()> {
+    if new_len < local_len {
+        return Err(UniversalIoError::Io(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            format!(
+                "Reopen encountered a smaller file than expected; old_len: {local_len}, new_len: {new_len}"
+            ),
+        )));
+    }
+    Ok(())
 }

@@ -1,20 +1,21 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient;
+use crate::common::reason::reason;
 use crate::common::save_on_disk::SaveOnDisk;
 use crate::common::storage_version::StorageVersion;
 use crate::common::types::PointOffsetType;
+use parking_lot::{RwLockUpgradableReadGuard, RwLockWriteGuard};
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::entry::StorageSegmentEntry as _;
 use crate::segment::segment::SegmentVersion;
 use crate::segment::types::SegmentConfig;
-use parking_lot::{RwLockUpgradableReadGuard, RwLockWriteGuard};
 
 use crate::shard::locked_segment::LockedSegment;
 use crate::shard::payload_index_schema::PayloadIndexSchema;
 use crate::shard::proxy_segment::UnsyncedProxySegment;
-use crate::shard::segment_holder::locked::UpdatesGuard;
+use crate::shard::segment_holder::locked::LockedSegmentHolder;
 use crate::shard::segment_holder::{SegmentHolder, SegmentId};
 use crate::shard::snapshots::snapshot_manifest::SnapshotManifest;
 
@@ -43,9 +44,10 @@ impl SegmentHolder {
         SegmentId,
         RwLockUpgradableReadGuard<'a, SegmentHolder>,
     )> {
-        // This counter will be used to measure operations on temp segment,
-        // which is part of internal process and can be ignored
-        let hw_counter = HardwareCounterCell::disposable();
+        let _scope = ambient::unmeasured_guard(reason(
+            "This counter will be used to measure operations on temp segment, \
+             which is part of internal process and can be ignored",
+        ));
 
         // Create temporary appendable segment to direct all proxy writes into
         let (tmp_segment, tmp_token) = segments_lock.build_tmp_segment(
@@ -63,11 +65,11 @@ impl SegmentHolder {
         let mut new_proxies = Vec::with_capacity(segment_ids.len());
         for segment_id in segment_ids {
             let segment = segments_lock.get(segment_id).unwrap();
-            let proxy = UnsyncedProxySegment::new(segment.clone());
+            let proxy = UnsyncedProxySegment::new(segment.clone())?;
 
             // Write segment is fresh, so it has no operations
             // Operation with number 0 will be applied
-            proxy.replicate_field_indexes(0, &hw_counter, &tmp_segment)?;
+            proxy.replicate_field_indexes(0, &tmp_segment)?;
             new_proxies.push((segment_id, proxy));
         }
 
@@ -99,7 +101,7 @@ impl SegmentHolder {
             // been changed. The probability is small, though, so we can afford this operation
             // under the full collection write lock
             let op_num = proxy.version();
-            if let Err(err) = proxy.replicate_field_indexes(op_num, &hw_counter, &tmp_segment) {
+            if let Err(err) = proxy.replicate_field_indexes(op_num, &tmp_segment) {
                 log::error!("Failed to replicate proxy segment field indexes, ignoring: {err}");
             }
 
@@ -127,41 +129,28 @@ impl SegmentHolder {
     /// If unproxying fails an error is returned with the lock and the proxy is left behind in the
     /// shard holder.
     pub fn try_unproxy_segment<'a>(
+        segments: &'a LockedSegmentHolder,
         segments_lock: RwLockUpgradableReadGuard<'a, SegmentHolder>,
         segment_id: SegmentId,
-        proxy_segment: LockedSegment,
-        updates_guard: UpdatesGuard<'a>,
     ) -> Result<
         RwLockUpgradableReadGuard<'a, SegmentHolder>,
         RwLockUpgradableReadGuard<'a, SegmentHolder>,
     > {
-        // We must propagate all changes in the proxy into their wrapped segments, as we'll put the
-        // wrapped segment back into the segment holder. This can be an expensive step,
-        // so it is important, that we don't block reads while doing this.
-
-        let proxy_segment = match proxy_segment {
-            LockedSegment::Proxy(proxy_segment) => proxy_segment,
-            LockedSegment::Original(_) => {
-                log::warn!(
-                    "Unproxying segment {segment_id} that is not proxified, that is unexpected, skipping",
-                );
-                return Err(segments_lock);
-            }
-        };
-
-        // propagate changes to wrapped segment with segment holder read lock
-        {
-            if let Err(err) = proxy_segment.write().propagate_to_wrapped() {
-                log::error!(
-                    "Propagating proxy segment {segment_id} changes to wrapped segment failed, ignoring: {err}",
-                );
-            }
+        if !matches!(segments_lock.get(segment_id), Some(LockedSegment::Proxy(_))) {
+            log::warn!(
+                "Unproxying segment {segment_id} that is not proxified, that is unexpected, skipping",
+            );
+            return Err(segments_lock);
         }
 
-        let mut write_segments = RwLockUpgradableReadGuard::upgrade(segments_lock);
-
-        let wrapped_segment = proxy_segment.read().wrapped_segment.clone();
-        write_segments.replace(segment_id, wrapped_segment).unwrap();
+        // Propagate changes to wrapped segment with segment holder read lock. On failure keep the
+        // proxy installed rather than unwrapping into a segment that never got the changes;
+        // `unproxy_all_segments` retries the propagation for every proxy left behind.
+        let (write_segments, updates_guard) =
+            match SegmentHolder::unproxy_segments(segments, segments_lock, &[segment_id]) {
+                Ok(unproxied) => unproxied,
+                Err((segments_lock, _err)) => return Err(segments_lock),
+            };
 
         drop(updates_guard); // Release updates lock as soon as possible
 
@@ -171,39 +160,18 @@ impl SegmentHolder {
 
     /// Unproxy all shard segments for [`proxy_all_segments_and_apply`].
     pub fn unproxy_all_segments(
+        segments: &LockedSegmentHolder,
         segments_lock: RwLockUpgradableReadGuard<SegmentHolder>,
-        proxies: Vec<(SegmentId, LockedSegment)>,
+        proxy_ids: &[SegmentId],
         tmp_segment_id: SegmentId,
-        updates_guard: UpdatesGuard<'_>,
     ) -> OperationResult<()> {
-        // We must propagate all changes in the proxy into their wrapped segments, as we'll put the
-        // wrapped segment back into the segment holder. This can be an expensive step,
-        // so it is important, that we don't block reads while doing this.
-
-        // propagate changes to wrapped segment with segment holder read lock
-        proxies
-            .iter()
-            .filter_map(|(segment_id, proxy_segment)| match proxy_segment {
-                LockedSegment::Proxy(proxy_segment) => Some((segment_id, proxy_segment)),
-                LockedSegment::Original(_) => None,
-            }).for_each(|(proxy_id, proxy_segment)| {
-            if let Err(err) = proxy_segment.write().propagate_to_wrapped() {
-                log::error!("Propagating proxy segment {proxy_id} changes to wrapped segment failed, ignoring: {err}");
-            }
-        });
-
-        // Swap out each proxy with wrapped segment once changes are propagated
-        let mut write_segments = RwLockUpgradableReadGuard::upgrade(segments_lock);
-        for (segment_id, proxy_segment) in proxies {
-            match proxy_segment {
-                LockedSegment::Proxy(proxy_segment) => {
-                    let wrapped_segment = proxy_segment.read().wrapped_segment.clone();
-                    write_segments.replace(segment_id, wrapped_segment)?;
-                }
-                // If already unproxied, do nothing
-                LockedSegment::Original(_) => {}
-            }
-        }
+        // Propagate all changes in the proxies into their wrapped segments and put the wrapped
+        // segments back into the segment holder. On failure nothing is unwrapped: every proxy
+        // stays installed and keeps serving its changes, and the temp segment they write into is
+        // left in place.
+        let (mut write_segments, updates_guard) =
+            SegmentHolder::unproxy_segments(segments, segments_lock, proxy_ids)
+                .map_err(|(_segments_lock, err)| err)?;
 
         debug_assert!(
             write_segments.get(tmp_segment_id).is_some(),

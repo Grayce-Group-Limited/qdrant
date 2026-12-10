@@ -3,21 +3,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use atomic_refcell::AtomicRefCell;
+use crate::common::ambient;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFile, MmapFs};
+use rand::Rng;
 use crate::sparse::common::sparse_vector::SparseVector;
 use crate::sparse::common::sparse_vector_fixture::random_sparse_vector;
 use crate::sparse::index::inverted_index::InvertedIndexReadWrite;
-use atomic_refcell::AtomicRefCell;
-use rand::Rng;
 
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::fixtures::payload_context_fixture::create_id_tracker_fixture;
 use crate::segment::index::VectorIndexRead;
-use crate::segment::index::sparse_index::sparse_index_config::{
-    SparseIndexConfig, SparseIndexType,
-};
+use crate::segment::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
 use crate::segment::index::sparse_index::sparse_vector_index::{
     SparseVectorIndex, SparseVectorIndexOpenArgs,
 };
@@ -61,10 +59,10 @@ pub fn fixture_sparse_index_from_iter<I: InvertedIndexReadWrite<MmapFile>>(
 
     let num_vectors = vectors.len();
     let mut num_vectors_not_empty = 0;
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
     for (idx, vec) in vectors.enumerate() {
         borrowed_storage
-            .insert_vector(idx as PointOffsetType, (&vec).into(), &hw_counter)
+            .insert_vector(idx as PointOffsetType, (&vec).into())
             .unwrap();
         num_vectors_not_empty += usize::from(!vec.is_empty());
     }

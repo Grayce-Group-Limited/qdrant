@@ -1,5 +1,5 @@
-use super::{UniversalFlush, UniversalRead, UniversalWriteFileOps};
-use crate::common::universal_io::{ByteOffset, UioResult};
+use super::{UniversalFlush, UniversalRead, UniversalWriteFs};
+use crate::common::universal_io::{ByteOffset, UioResult, UniversalReadFsAsync};
 
 /// A file handle that supports atomic appends at a caller-provided offset.
 ///
@@ -7,6 +7,13 @@ use crate::common::universal_io::{ByteOffset, UioResult};
 /// (object stores) cannot offer random-offset writes, so the two mutation
 /// capabilities stay independent — a backend implements either, both, or
 /// neither.
+///
+/// [`UniversalRead::Fs`] is pinned from both sides here: it opens `Self` for
+/// reading (`Fs::File = Self`) and hands `Self` out as its append handle
+/// (`Fs::AppendFile = Self`), so `S::Fs` is the file-creating, append-opening
+/// filesystem without a second associated type. As on the read side it is the
+/// canonical producer, not the only one — code that accepts any takes
+/// `&impl UniversalWriteFs<AppendFile = S>`.
 ///
 /// # Contract
 ///
@@ -19,7 +26,7 @@ use crate::common::universal_io::{ByteOffset, UioResult};
 ///   rejected with [`AppendOffsetConflict`] and nothing is written — so a
 ///   duplicate of an append that already landed conflicts instead of
 ///   appending twice. To recover from a conflict, re-check the length
-///   ([`len`], after [`reopen`] on a stale handle) to learn where the file
+///   ([`len`], after [`live_reload`] on a stale handle) to learn where the file
 ///   actually ends before appending anew.
 /// - Single logical writer: exactly one handle appends to a given file at a
 ///   time. With concurrent appenders, object-store backends reject
@@ -27,10 +34,10 @@ use crate::common::universal_io::{ByteOffset, UioResult};
 ///   non-atomically, so an out-of-contract concurrent grow can land data
 ///   past the validated offset (never overwriting existing bytes).
 /// - After `Ok`, this handle's [`len`]/reads observe the appended bytes.
-///   Other handles (including clones) must [`reopen`] first. For mmap-backed
+///   Other handles (including clones) must [`live_reload`] first. For mmap-backed
 ///   handles this is a hard requirement rather than staleness: an append may
 ///   move the shared mapping, so any later read through a clone that has not
-///   [`reopen`]ed is undefined behavior (see [`MmapFile`]).
+///   [`live_reload`]ed is undefined behavior (see [`MmapFile`]).
 /// - Durability: local backends require running [`UniversalFlush::flusher`];
 ///   object-store backends are durable when `append` returns `Ok` (their
 ///   flusher is a no-op).
@@ -40,7 +47,7 @@ use crate::common::universal_io::{ByteOffset, UioResult};
 ///   rather than duplicating; re-check the length before appending at a new
 ///   offset.
 /// - Requires a handle opened with `writeable: true` — either through
-///   [`UniversalWriteFileOps::open_append`], or through
+///   [`UniversalWriteFs::open_append`], or through
 ///   [`UniversalReadFs::open`] on a backend whose read handle appends. Not
 ///   supported on `prevent_caching` (`O_DIRECT`) handles.
 /// - Appending no bytes trivially succeeds, without touching the file or
@@ -56,8 +63,10 @@ use crate::common::universal_io::{ByteOffset, UioResult};
 /// [`UniversalWrite`]: super::UniversalWrite
 /// [`UniversalWrite::write`]: super::UniversalWrite::write
 /// [`len`]: UniversalRead::len
-/// [`reopen`]: UniversalRead::reopen
-pub trait UniversalAppend: UniversalRead<Fs: UniversalWriteFileOps> + UniversalFlush {
+/// [`live_reload`]: UniversalRead::live_reload
+pub trait UniversalAppend:
+    UniversalRead<Fs: UniversalWriteFs<AppendFile = Self>> + UniversalFlush
+{
     /// Atomically grow the file by appending `data` at exactly `offset`,
     /// which must equal the current end of file; rejected with
     /// [`AppendOffsetConflict`] otherwise.
@@ -85,4 +94,17 @@ pub trait UniversalAppend: UniversalRead<Fs: UniversalWriteFileOps> + UniversalF
 
     // When adding provided methods, don't forget to update impls in
     // crate::universal_io::wrappers::*.
+}
+
+pub trait UniversalAppendFs:
+    UniversalReadFsAsync<File = <Self as UniversalWriteFs>::AppendFile>
+    + UniversalWriteFs<AppendFile: UniversalAppend>
+{
+}
+
+impl<Fs> UniversalAppendFs for Fs
+where
+    Fs: UniversalReadFsAsync + UniversalWriteFs<AppendFile = Self::File>,
+    Self::File: UniversalAppend,
+{
 }

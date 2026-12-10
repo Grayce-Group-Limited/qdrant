@@ -14,35 +14,31 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use crate::common::ambient;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::bitvec::BitSlice;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::mmap::AdviceSetting;
+use crate::common::reason::reason;
 use crate::common::types::{PointOffsetType, ScoreType};
 use crate::common::universal_io::{MmapFile, MmapFs, Populate, UserData};
-use crate::quantization::EncodedStorage;
-use crate::quantization::turboquant::EncodedQueryTQ;
 use crate::quantization::turboquant::quantization::TurboQuantizer;
+use crate::quantization::turboquant::{EncodedQueryTQ, TQBits};
+use crate::quantization::{EncodedStorage, EncodedStorageWrite};
 use smallvec::{SmallVec, smallvec};
 
-use super::super::shared::{
-    DELETED_DIR_PATH, TQDT_BITS, TQDT_MODE, TQDT_ROTATION, VECTORS_DIR_PATH,
-};
+use super::super::shared::{self, DELETED_DIR_PATH, VECTORS_DIR_PATH};
 use crate::segment::common::Flusher;
+use crate::segment::common::flags::FlagsMode;
 use crate::segment::common::flags::bitvec_flags::BitvecFlags;
-use crate::segment::common::flags::dynamic_stored_flags::DynamicStoredFlags;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::named_vectors::{CowMultiVector, CowVector};
 use crate::segment::data_types::vectors::{
     DenseVector, MultiDenseVectorInternal, TypedMultiDenseVector, TypedMultiDenseVectorRef,
     VectorElementType, VectorRef,
 };
 use crate::segment::spaces::metric::Metric;
-use crate::segment::spaces::simple::{
-    CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric,
-};
+use crate::segment::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
 use crate::segment::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
 use crate::segment::vector_storage::chunked_vectors::ChunkedVectors;
 use crate::segment::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::MultivectorMmapOffset;
@@ -108,6 +104,7 @@ pub fn open_appendable_turbo_multi_vector_storage(
     path: &Path,
     dim: usize,
     distance: Distance,
+    bits: TQBits,
     multi_vector_config: MultiVectorConfig,
     in_ram: bool,
 ) -> OperationResult<AppendableMmapMultiTurboVectorStorage> {
@@ -115,14 +112,7 @@ pub fn open_appendable_turbo_multi_vector_storage(
 
     let populate = Populate::from(in_ram);
 
-    let quantizer = TurboQuantizer::new(
-        dim,
-        TQDT_BITS,
-        TQDT_MODE,
-        distance.into(),
-        TQDT_ROTATION,
-        None,
-    );
+    let quantizer = shared::build_quantizer(dim, distance, bits);
 
     let storage = QuantizedChunkedStorage::new(
         MmapFs,
@@ -139,9 +129,11 @@ pub fn open_appendable_turbo_multi_vector_storage(
         populate,
     )?;
 
-    let deleted = BitvecFlags::new(
+    let deleted = BitvecFlags::open_or_create(
         MmapFs,
-        DynamicStoredFlags::open(&MmapFs, &path.join(DELETED_DIR_PATH), populate)?,
+        &path.join(DELETED_DIR_PATH),
+        FlagsMode::from_feature_flags(),
+        populate,
     )?;
     let deleted_count = deleted.count_trues();
 
@@ -158,14 +150,6 @@ pub fn open_appendable_turbo_multi_vector_storage(
         multi_vector_config,
         quantization_buffer,
     })
-}
-
-/// Rejection message for a multivector that cannot fit a whole storage chunk
-/// ([`AppendableMmapMultiTurboVectorStorage::fresh_range_start`] returning `None`). Single
-/// source of truth for both write paths; only the error class differs by call
-/// site (user error on ingest, service error on the optimizer merge).
-fn exceeds_chunk_capacity_message(count: PointOffsetType) -> String {
-    format!("Multivector of {count} subvectors exceeds the chunk capacity")
 }
 
 impl AppendableMmapMultiTurboVectorStorage {
@@ -249,7 +233,6 @@ impl AppendableMmapMultiTurboVectorStorage {
         let records = self
             .storage
             .get_many::<Random>(offset.offset, offset.count as usize)
-            // SAFETY: `fresh_range_start` guarantees ranges never straddle across a boundary.
             .expect("Multivector not found");
         self.dequantize_records(&records)
     }
@@ -295,24 +278,6 @@ impl AppendableMmapMultiTurboVectorStorage {
             })
     }
 
-    /// Start of a fresh range for `count` records, never straddling a chunk
-    /// boundary: skips the tail when the range wouldn't fit it, `None` when
-    /// even a whole chunk can't hold it. Callers classify the `None` case via
-    /// [`exceeds_chunk_capacity_message`]: user error on the ingest path,
-    /// service error on the optimizer merge.
-    fn fresh_range_start(&self, count: PointOffsetType) -> Option<PointOffsetType> {
-        let start = self.storage.vectors_count() as PointOffsetType;
-        let left = self.storage.get_remaining_chunk_keys(start);
-        if count as usize <= left {
-            return Some(start);
-        }
-        let next_chunk = start + left as PointOffsetType;
-        if count as usize > self.storage.get_remaining_chunk_keys(next_chunk) {
-            return None;
-        }
-        Some(next_chunk)
-    }
-
     /// Record range for upserting `count` records at `key`: reuse the existing
     /// range in place when the new count fits its capacity, else allocate a
     /// fresh range at the end.
@@ -320,7 +285,7 @@ impl AppendableMmapMultiTurboVectorStorage {
         &self,
         key: PointOffsetType,
         count: PointOffsetType,
-    ) -> OperationResult<MultivectorMmapOffset> {
+    ) -> MultivectorMmapOffset {
         let mut offset = self
             .offsets
             .get::<Random>(key as VectorOffsetType)
@@ -328,20 +293,15 @@ impl AppendableMmapMultiTurboVectorStorage {
             .unwrap_or_default();
 
         if count > offset.capacity {
-            // User error so WAL replay skips the op instead of crash-looping.
-            // Reachable only internally (no `MAX_MULTIVECTOR_FLATTENED_LEN` check).
-            let fresh_start = self.fresh_range_start(count).ok_or_else(|| {
-                OperationError::malformed_vector_blob(exceeds_chunk_capacity_message(count))
-            })?;
             offset = MultivectorMmapOffset {
-                offset: fresh_start,
+                offset: self.storage.vectors_count() as PointOffsetType,
                 count,
                 capacity: count,
             };
         } else {
             offset.count = count;
         }
-        Ok(offset)
+        offset
     }
 
     /// Encode and upsert one multivector at `key`.
@@ -349,12 +309,11 @@ impl AppendableMmapMultiTurboVectorStorage {
         &mut self,
         key: PointOffsetType,
         multi_vector: TypedMultiDenseVectorRef<'_, VectorElementType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         assert_eq!(multi_vector.dim, self.dim);
 
         let count = multi_vector.vectors_count() as PointOffsetType;
-        let offset = self.record_range_for_upsert(key, count)?;
+        let offset = self.record_range_for_upsert(key, count);
 
         for (i, inner) in multi_vector
             .flattened_vectors
@@ -364,14 +323,10 @@ impl AppendableMmapMultiTurboVectorStorage {
             let quantized = self
                 .quantizer
                 .quantize(inner, &mut self.quantization_buffer);
-            self.storage.upsert_vector(
-                offset.offset + i as PointOffsetType,
-                &quantized,
-                hw_counter,
-            )?;
+            self.storage
+                .upsert_vector(offset.offset + i as PointOffsetType, &quantized)?;
         }
-        self.offsets
-            .insert(key as VectorOffsetType, &[offset], hw_counter)?;
+        self.offsets.insert(key as VectorOffsetType, &[offset])?;
         self.set_deleted(key, false);
 
         Ok(())
@@ -385,7 +340,6 @@ impl AppendableMmapMultiTurboVectorStorage {
         &mut self,
         key: PointOffsetType,
         bytes: &[u8],
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         let record_size = self.quantizer.quantized_size();
         if bytes.is_empty() || !bytes.len().is_multiple_of(record_size) {
@@ -396,17 +350,13 @@ impl AppendableMmapMultiTurboVectorStorage {
         }
 
         let count = (bytes.len() / record_size) as PointOffsetType;
-        let offset = self.record_range_for_upsert(key, count)?;
+        let offset = self.record_range_for_upsert(key, count);
 
         for (i, encoded) in bytes.chunks_exact(record_size).enumerate() {
-            self.storage.upsert_vector(
-                offset.offset + i as PointOffsetType,
-                encoded,
-                hw_counter,
-            )?;
+            self.storage
+                .upsert_vector(offset.offset + i as PointOffsetType, encoded)?;
         }
-        self.offsets
-            .insert(key as VectorOffsetType, &[offset], hw_counter)?;
+        self.offsets.insert(key as VectorOffsetType, &[offset])?;
         self.set_deleted(key, false);
 
         Ok(())
@@ -485,41 +435,12 @@ impl AppendableMmapMultiTurboVectorStorage {
         max_sim.into_iter().sum()
     }
 
-    /// Asymmetric MaxSim score of a precomputed multi-query against stored point
-    /// `key`: each inner query vector takes its best similarity to any of the
-    /// point's inner records, summed.
-    pub fn score_point_max_similarity(
-        &self,
-        query: &[EncodedQueryTQ],
-        key: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
-    ) -> ScoreType {
-        let Some(offset) = self.get_offset::<Random>(key) else {
-            log::error!("Multivector not found");
-            return ScoreType::NEG_INFINITY;
-        };
-
-        let records = self
-            .storage
-            .get_many::<Random>(offset.offset, offset.count as usize)
-            .expect("Multivector not found");
-
-        hw_counter
-            .cpu_counter()
-            .incr_delta(records.len() * query.len());
-
-        hw_counter.vector_io_read().incr_delta(records.len());
-
-        self.score_records_max_similarity(query, &records)
-    }
-
     /// Symmetric MaxSim score between two stored points. Reads both points'
     /// records, so it accounts its own IO and CPU.
     pub fn score_internal_max_similarity(
         &self,
         point_a: PointOffsetType,
         point_b: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
     ) -> ScoreType {
         let (Some(offset_a), Some(offset_b)) = (
             self.get_offset::<Random>(point_a),
@@ -539,12 +460,9 @@ impl AppendableMmapMultiTurboVectorStorage {
             .get_many::<Random>(offset_b.offset, offset_b.count as usize)
             .expect("Multivector not found");
 
-        hw_counter
-            .cpu_counter()
-            .incr_delta(records_a.len() * offset_b.count as usize);
-        hw_counter
-            .vector_io_read()
-            .incr_delta(records_a.len() + records_b.len());
+        HwMetric::Cpu.bump(records_a.len() * offset_b.count as usize);
+        let mul = usize::from(self.storage.is_cold()); // Reads from RAM don't count as IO.
+        HwMetric::VectorIoRead.bump((records_a.len() + records_b.len()) * mul);
 
         let quantized_size = self.quantizer.quantized_size();
         let mut sum = 0.0;
@@ -568,11 +486,11 @@ impl VectorStorageRead for AppendableMmapMultiTurboVectorStorage {
     }
 
     fn datatype(&self) -> VectorStorageDatatype {
-        VectorStorageDatatype::Turbo4
+        shared::storage_datatype(&self.quantizer)
     }
 
-    fn is_on_disk(&self) -> bool {
-        self.storage.is_on_disk()
+    fn is_cold(&self) -> bool {
+        self.storage.is_cold()
     }
 
     fn total_vector_count(&self) -> usize {
@@ -613,11 +531,10 @@ impl VectorStorageRead for AppendableMmapMultiTurboVectorStorage {
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         self.for_each_record_range::<P, _>(keys, |user_data, key, records| {
             callback(user_data, key, self.dequantize_records(records));
         })
-        .expect("read TQ multivectors");
     }
 
     fn read_vector_bytes<P: AccessPattern, U: Copy + UserData>(
@@ -633,14 +550,9 @@ impl VectorStorageRead for AppendableMmapMultiTurboVectorStorage {
 }
 
 impl VectorStorage for AppendableMmapMultiTurboVectorStorage {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()> {
         let multi_vector: TypedMultiDenseVectorRef<VectorElementType> = vector.try_into()?;
-        self.insert_multi(key, multi_vector, hw_counter)
+        self.insert_multi(key, multi_vector)
     }
 
     fn flusher(&self) -> Flusher {
@@ -679,26 +591,12 @@ impl TurboMultiScoring for AppendableMmapMultiTurboVectorStorage {
         AppendableMmapMultiTurboVectorStorage::preprocess_query(self, query)
     }
 
-    fn score_point_max_similarity(
-        &self,
-        query: &[EncodedQueryTQ],
-        key: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
-    ) -> ScoreType {
-        AppendableMmapMultiTurboVectorStorage::score_point_max_similarity(
-            self, query, key, hw_counter,
-        )
-    }
-
     fn score_internal_max_similarity(
         &self,
         point_a: PointOffsetType,
         point_b: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
     ) -> ScoreType {
-        AppendableMmapMultiTurboVectorStorage::score_internal_max_similarity(
-            self, point_a, point_b, hw_counter,
-        )
+        AppendableMmapMultiTurboVectorStorage::score_internal_max_similarity(self, point_a, point_b)
     }
 
     fn score_records_max_similarity(&self, query: &[EncodedQueryTQ], records: &[u8]) -> ScoreType {
@@ -733,8 +631,6 @@ impl MultiTQVectorStorageRead for AppendableMmapMultiTurboVectorStorage {
                 self.storage
                     .get_many::<P>(offset.offset, offset.count as usize)
             })
-            // `get_many` is also `None` for a range across multiple chunks, but
-            // `fresh_range_start` guarantees ranges never straddle a boundary.
             .expect("Multivector not found")
     }
 }
@@ -746,7 +642,7 @@ impl MultiTQVectorStorage for AppendableMmapMultiTurboVectorStorage {
         stopped: &AtomicBool,
     ) -> OperationResult<Range<PointOffsetType>> {
         let record_size = self.quantizer.quantized_size();
-        let disposed_hw = HardwareCounterCell::disposable();
+        let _scope = ambient::unmeasured_guard(reason("Internal operation"));
         let start_index = self.offsets.len() as PointOffsetType;
 
         for (blob, deleted) in other_vectors {
@@ -760,17 +656,10 @@ impl MultiTQVectorStorage for AppendableMmapMultiTurboVectorStorage {
 
             let count = (blob.len() / record_size) as u32;
             let key = self.offsets.len() as PointOffsetType;
-            // Optimizer merge of already-stored data: over-capacity here is
-            // genuine corruption, kept as a service error.
-            let inner_start = self.fresh_range_start(count).ok_or_else(|| {
-                OperationError::service_error(exceeds_chunk_capacity_message(count))
-            })?;
+            let inner_start = self.storage.vectors_count() as PointOffsetType;
             for (i, record) in blob.chunks_exact(record_size).enumerate() {
-                self.storage.upsert_vector(
-                    inner_start + i as PointOffsetType,
-                    record,
-                    &disposed_hw,
-                )?;
+                self.storage
+                    .upsert_vector(inner_start + i as PointOffsetType, record)?;
             }
 
             let offset = MultivectorMmapOffset {
@@ -778,8 +667,7 @@ impl MultiTQVectorStorage for AppendableMmapMultiTurboVectorStorage {
                 count,
                 capacity: count,
             };
-            self.offsets
-                .insert(key as VectorOffsetType, &[offset], &disposed_hw)?;
+            self.offsets.insert(key as VectorOffsetType, &[offset])?;
             self.set_deleted(key, deleted);
         }
 
@@ -797,6 +685,7 @@ mod tests {
     use super::*;
     use crate::segment::data_types::vectors::{DenseVector, MultiDenseVectorInternal};
     use crate::segment::vector_storage::common::CHUNK_SIZE;
+    use crate::segment::vector_storage::turbo::shared::{TQDT_MODE, TQDT_ROTATION};
 
     /// Deterministic multivectors of unit inner vectors; point `i` gets `(i % 4) + 1` inner vectors.
     fn make_multi_vectors(dim: usize, count: usize, seed: u64) -> Vec<MultiDenseVectorInternal> {
@@ -844,14 +733,12 @@ mod tests {
     fn insert_all(
         storage: &mut AppendableMmapMultiTurboVectorStorage,
         vectors: &[MultiDenseVectorInternal],
-        hw: &HardwareCounterCell,
     ) {
         for (i, multi) in vectors.iter().enumerate() {
             storage
                 .insert_vector(
                     i as PointOffsetType,
                     TypedMultiDenseVectorRef::from(multi).into(),
-                    hw,
                 )
                 .unwrap();
         }
@@ -865,11 +752,9 @@ mod tests {
 
     impl Oracle {
         fn new(dim: usize, distance: Distance) -> Self {
-            // TQDT_BITS / TQDT_MODE come from turbo/mod.rs via the production
-            // `use super::{…}` + the test module's `use super::*;` (same as the dense tests).
             let quantizer = TurboQuantizer::new(
                 dim,
-                TQDT_BITS,
+                TQBits::Bits4,
                 TQDT_MODE,
                 distance.into(),
                 TQDT_ROTATION,
@@ -910,7 +795,7 @@ mod tests {
             for dim in [1, 127, 128, 1025] {
                 let distance = Distance::Dot;
                 let dir = Builder::new().prefix("turbo_multi").tempdir().unwrap();
-                let hw_counter = HardwareCounterCell::new();
+                let _scope = ambient::test_guard();
 
                 let oracle = Oracle::new(dim, distance);
                 let inputs = make_multi_vectors(dim, COUNT, seed);
@@ -923,11 +808,12 @@ mod tests {
                         dir.path(),
                         dim,
                         distance,
+                        TQBits::Bits4,
                         MultiVectorConfig::default(),
                         false,
                     )
                     .unwrap();
-                    insert_all(&mut storage, &inputs, &hw_counter);
+                    insert_all(&mut storage, &inputs);
                     assert_eq!(storage.total_vector_count(), COUNT);
                     storage.flusher()().unwrap();
                 }
@@ -937,6 +823,7 @@ mod tests {
                     dir.path(),
                     dim,
                     distance,
+                    TQBits::Bits4,
                     MultiVectorConfig::default(),
                     true,
                 )
@@ -1037,6 +924,7 @@ mod tests {
                         dir.path(),
                         dim,
                         distance,
+                        TQBits::Bits4,
                         MultiVectorConfig::default(),
                         false,
                     )
@@ -1068,6 +956,7 @@ mod tests {
                     dir.path(),
                     dim,
                     distance,
+                    TQBits::Bits4,
                     MultiVectorConfig::default(),
                     true,
                 )
@@ -1105,18 +994,19 @@ mod tests {
             let distance = Distance::Dot;
             let src_dir = Builder::new().prefix("turbo_multi_src").tempdir().unwrap();
             let dst_dir = Builder::new().prefix("turbo_multi_dst").tempdir().unwrap();
-            let hw_counter = HardwareCounterCell::new();
+            let _scope = ambient::test_guard();
             let stopped = AtomicBool::new(false);
 
             let mut src = open_appendable_turbo_multi_vector_storage(
                 src_dir.path(),
                 DIM,
                 distance,
+                TQBits::Bits4,
                 MultiVectorConfig::default(),
                 true,
             )
             .unwrap();
-            insert_all(&mut src, &make_multi_vectors(DIM, COUNT, seed), &hw_counter);
+            insert_all(&mut src, &make_multi_vectors(DIM, COUNT, seed));
             src.delete_vector(2).unwrap();
             src.delete_vector(7).unwrap();
 
@@ -1124,6 +1014,7 @@ mod tests {
                 dst_dir.path(),
                 DIM,
                 distance,
+                TQBits::Bits4,
                 MultiVectorConfig::default(),
                 true,
             )
@@ -1159,6 +1050,7 @@ mod tests {
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
@@ -1199,12 +1091,13 @@ mod tests {
         const DIM: usize = 128;
         let distance = Distance::Dot;
         let dir = Builder::new().prefix("turbo_multi_cap").tempdir().unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
 
         let mut storage = open_appendable_turbo_multi_vector_storage(
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
@@ -1227,11 +1120,7 @@ mod tests {
         // count=3 allocates 3 records.
         let initial = multi_of(DIM, 3, 1);
         storage
-            .insert_vector(
-                0,
-                TypedMultiDenseVectorRef::from(&initial).into(),
-                &hw_counter,
-            )
+            .insert_vector(0, TypedMultiDenseVectorRef::from(&initial).into())
             .unwrap();
         assert_eq!(storage.total_vector_count(), 1);
         assert_eq!(inner_records(&storage), 3);
@@ -1242,11 +1131,7 @@ mod tests {
         // and the in-place overwrite stores the new bytes.
         let shrunk = multi_of(DIM, 2, 2);
         storage
-            .insert_vector(
-                0,
-                TypedMultiDenseVectorRef::from(&shrunk).into(),
-                &hw_counter,
-            )
+            .insert_vector(0, TypedMultiDenseVectorRef::from(&shrunk).into())
             .unwrap();
         assert_eq!(inner_records(&storage), 3);
         assert_eq!(storage.get_multi_tq::<Random>(0).len(), 2 * record_size);
@@ -1261,11 +1146,7 @@ mod tests {
         // Regrow to count=3: still within capacity, no inner-space growth.
         let regrown = multi_of(DIM, 3, 3);
         storage
-            .insert_vector(
-                0,
-                TypedMultiDenseVectorRef::from(&regrown).into(),
-                &hw_counter,
-            )
+            .insert_vector(0, TypedMultiDenseVectorRef::from(&regrown).into())
             .unwrap();
         assert_eq!(inner_records(&storage), 3);
         assert_eq!(storage.get_multi_tq::<Random>(0).len(), 3 * record_size);
@@ -1274,11 +1155,7 @@ mod tests {
         // Grow to count=5: re-append, old range becomes garbage (3 + 5 records).
         let grown = multi_of(DIM, 5, 4);
         storage
-            .insert_vector(
-                0,
-                TypedMultiDenseVectorRef::from(&grown).into(),
-                &hw_counter,
-            )
+            .insert_vector(0, TypedMultiDenseVectorRef::from(&grown).into())
             .unwrap();
         assert_eq!(storage.total_vector_count(), 1);
         assert_eq!(inner_records(&storage), 8);
@@ -1288,24 +1165,24 @@ mod tests {
         assert_blob(&storage, &grown);
     }
 
-    /// Both write paths skip the chunk tail when a fresh range would straddle
-    /// the boundary (mirroring the multi-dense storage), so a multivector never
-    /// spans two chunks and reads stay borrowable.
+    /// Both write paths place fresh ranges at the end of the record space, so a
+    /// multivector may span two chunks; those reads copy instead of borrowing.
     #[test]
-    fn fresh_ranges_skip_chunk_tail_so_reads_borrow() {
+    fn fresh_ranges_straddle_chunks_and_reads_stitch() {
         const DIM: usize = 128;
         let distance = Distance::Dot;
         let dir = Builder::new()
             .prefix("turbo_multi_straddle")
             .tempdir()
             .unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
         let stopped = AtomicBool::new(false);
 
         let mut storage = open_appendable_turbo_multi_vector_storage(
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
@@ -1322,110 +1199,92 @@ mod tests {
         storage.update_from(&mut it, &stopped).unwrap();
         assert_eq!(storage.storage.vectors_count(), records_per_chunk - 1);
 
-        // count=3 does not fit the chunk's single remaining slot: the tail is
-        // skipped and the range starts at the next chunk boundary.
+        // count=3 does not fit the chunk's single remaining slot, so the run
+        // continues into the next chunk. No slot is skipped.
         let multi = multi_of(DIM, 3, 7);
         storage
-            .insert_vector(
-                1,
-                TypedMultiDenseVectorRef::from(&multi).into(),
-                &hw_counter,
-            )
+            .insert_vector(1, TypedMultiDenseVectorRef::from(&multi).into())
             .unwrap();
         let offset = storage.get_offset::<Random>(1).unwrap();
-        assert_eq!(offset.offset as usize, records_per_chunk);
+        assert_eq!(offset.offset as usize, records_per_chunk - 1);
         assert_eq!(offset.count, 3);
-        // One padding slot at the chunk tail, never referenced by any offset.
-        assert_eq!(storage.storage.vectors_count(), records_per_chunk + 3);
+        assert_eq!(storage.storage.vectors_count(), records_per_chunk + 2);
 
-        // Within one chunk the getter borrows, and the bytes are exact.
+        // Straddling reads copy, and the bytes are exact.
         let blob = storage.get_multi_tq::<Random>(1);
-        assert!(matches!(blob, Cow::Borrowed(_)));
+        assert!(matches!(blob, Cow::Owned(_)));
         assert_eq!(
             blob.as_ref(),
             oracle.encode_multi(&multi).concat().as_slice(),
         );
 
-        // `update_from` skips too: pad to one slot before the second chunk
-        // boundary, then append a 3-record point that lands at the boundary.
-        let pad = records_per_chunk - 4;
-        let tail_skipped = multi_of(DIM, 3, 8);
+        // Same for `update_from`: pad to one slot before the second boundary,
+        // then append a 3-record point that crosses it.
+        let pad = records_per_chunk - 3;
+        let straddling = multi_of(DIM, 3, 8);
         let blobs = [
             vec![0u8; pad * record_size],
-            oracle.encode_multi(&tail_skipped).concat(),
+            oracle.encode_multi(&straddling).concat(),
         ];
         let mut it = blobs.iter().map(|b| (Cow::from(b.as_slice()), false));
         storage.update_from(&mut it, &stopped).unwrap();
         let offset = storage.get_offset::<Random>(3).unwrap();
-        assert_eq!(offset.offset as usize, 2 * records_per_chunk);
-        // The skipped slot at the second boundary is never referenced.
-        assert_eq!(storage.storage.vectors_count(), 2 * records_per_chunk + 3);
+        assert_eq!(offset.offset as usize, 2 * records_per_chunk - 1);
+        assert_eq!(storage.storage.vectors_count(), 2 * records_per_chunk + 2);
 
-        // The range stays within one chunk: borrowed read, exact bytes.
         let blob = storage.get_multi_tq::<Random>(3);
-        assert!(matches!(blob, Cow::Borrowed(_)));
+        assert!(matches!(blob, Cow::Owned(_)));
         assert_eq!(
             blob.as_ref(),
-            oracle.encode_multi(&tail_skipped).concat().as_slice(),
+            oracle.encode_multi(&straddling).concat().as_slice(),
         );
     }
 
-    /// The largest multivector that fits one chunk is accepted; one subvector
-    /// more is rejected at write time on both write paths (`fresh_range_start`).
-    /// Cheap thanks to the small 512 KiB test-build `CHUNK_SIZE`.
+    /// A multivector larger than a whole chunk is stored and read back on both
+    /// write paths. Cheap thanks to the small 512 KiB test-build `CHUNK_SIZE`.
     #[test]
-    fn chunk_sized_multivector_accepted_one_larger_rejected() {
+    fn multivector_larger_than_a_chunk_round_trips() {
         const DIM: usize = 128;
         let distance = Distance::Dot;
         let dir = Builder::new()
             .prefix("turbo_multi_oversized")
             .tempdir()
             .unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
         let stopped = AtomicBool::new(false);
 
         let mut storage = open_appendable_turbo_multi_vector_storage(
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
         .unwrap();
         let record_size = storage.quantized_vector_size();
         let records_per_chunk = CHUNK_SIZE / record_size;
+        let oracle = Oracle::new(DIM, distance);
 
-        // Exactly one whole chunk of records is the maximum allowed.
-        let max_blob = vec![0u8; records_per_chunk * record_size];
-        let mut it = std::iter::once((Cow::from(max_blob.as_slice()), false));
+        // One record past a whole chunk, so the range covers two of them
+        let blob = vec![0u8; (records_per_chunk + 1) * record_size];
+        let mut it = std::iter::once((Cow::from(blob.as_slice()), false));
         assert_eq!(storage.update_from(&mut it, &stopped).unwrap(), 0..1);
-        let blob = storage.get_multi_tq::<Random>(0);
-        assert!(matches!(blob, Cow::Borrowed(_)));
-        assert_eq!(blob.as_ref(), max_blob.as_slice());
 
-        // One subvector more cannot fit any chunk: rejected via `update_from`...
-        let oversized_blob = vec![0u8; (records_per_chunk + 1) * record_size];
-        let mut it = std::iter::once((Cow::from(oversized_blob.as_slice()), false));
-        assert!(storage.update_from(&mut it, &stopped).is_err());
+        let read = storage.get_multi_tq::<Random>(0);
+        assert!(matches!(read, Cow::Owned(_)), "straddling read must copy");
+        assert_eq!(read.as_ref(), blob.as_slice());
 
-        // ...and via `insert_vector`, before any record is written.
-        let oversized = multi_of(DIM, records_per_chunk + 1, 11);
-        assert!(
-            storage
-                .insert_vector(
-                    1,
-                    TypedMultiDenseVectorRef::from(&oversized).into(),
-                    &hw_counter,
-                )
-                .is_err()
-        );
+        // Same through `insert_vector`
+        let multi = multi_of(DIM, records_per_chunk + 1, 11);
+        storage
+            .insert_vector(1, TypedMultiDenseVectorRef::from(&multi).into())
+            .unwrap();
 
-        // The rejected points left no trace; the accepted one is intact.
-        assert_eq!(storage.total_vector_count(), 1);
-        assert_eq!(storage.storage.vectors_count(), records_per_chunk);
+        assert_eq!(storage.total_vector_count(), 2);
         assert_eq!(
-            storage.get_multi_tq::<Random>(0).as_ref(),
-            max_blob.as_slice()
+            storage.get_multi_tq::<Random>(1).as_ref(),
+            oracle.encode_multi(&multi).concat().as_slice(),
         );
     }
 
@@ -1440,18 +1299,19 @@ mod tests {
                 .prefix("turbo_multi_reinsert")
                 .tempdir()
                 .unwrap();
-            let hw_counter = HardwareCounterCell::new();
+            let _scope = ambient::test_guard();
 
             let mut storage = open_appendable_turbo_multi_vector_storage(
                 dir.path(),
                 DIM,
                 distance,
+                TQBits::Bits4,
                 MultiVectorConfig::default(),
                 true,
             )
             .unwrap();
             let inputs = make_multi_vectors(DIM, 2, seed);
-            insert_all(&mut storage, &inputs, &hw_counter);
+            insert_all(&mut storage, &inputs);
 
             assert_eq!(storage.deleted_vector_count(), 0);
 
@@ -1462,11 +1322,7 @@ mod tests {
             assert!(storage.is_deleted_vector(0));
 
             storage
-                .insert_vector(
-                    0,
-                    TypedMultiDenseVectorRef::from(&inputs[0]).into(),
-                    &hw_counter,
-                )
+                .insert_vector(0, TypedMultiDenseVectorRef::from(&inputs[0]).into())
                 .unwrap();
             assert!(!storage.is_deleted_vector(0));
             assert_eq!(storage.deleted_vector_count(), 0);
@@ -1486,21 +1342,18 @@ mod tests {
                 .prefix("turbo_multi_avail")
                 .tempdir()
                 .unwrap();
-            let hw_counter = HardwareCounterCell::new();
+            let _scope = ambient::test_guard();
 
             let mut storage = open_appendable_turbo_multi_vector_storage(
                 dir.path(),
                 DIM,
                 distance,
+                TQBits::Bits4,
                 MultiVectorConfig::default(),
                 true,
             )
             .unwrap();
-            insert_all(
-                &mut storage,
-                &make_multi_vectors(DIM, COUNT, seed),
-                &hw_counter,
-            );
+            insert_all(&mut storage, &make_multi_vectors(DIM, COUNT, seed));
 
             let record_size = storage.quantized_vector_size();
             // make_multi_vectors gives point i (i % 4) + 1 inner vectors.
@@ -1537,6 +1390,7 @@ mod tests {
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
@@ -1564,30 +1418,29 @@ mod tests {
                 .prefix("turbo_multi_read_batch")
                 .tempdir()
                 .unwrap();
-            let hw_counter = HardwareCounterCell::new();
+            let _scope = ambient::test_guard();
 
             let mut storage = open_appendable_turbo_multi_vector_storage(
                 dir.path(),
                 DIM,
                 distance,
+                TQBits::Bits4,
                 MultiVectorConfig::default(),
                 true,
             )
             .unwrap();
-            insert_all(
-                &mut storage,
-                &make_multi_vectors(DIM, COUNT, seed),
-                &hw_counter,
-            );
+            insert_all(&mut storage, &make_multi_vectors(DIM, COUNT, seed));
 
             // User data is an arbitrary tag we expect echoed back beside each offset.
             let keys: Vec<(usize, PointOffsetType)> =
                 (0..COUNT).map(|i| (i * 10, i as PointOffsetType)).collect();
 
             let mut seen: Vec<(usize, PointOffsetType, MultiDenseVectorInternal)> = Vec::new();
-            storage.read_vectors::<Random, usize>(keys.iter().copied(), |tag, offset, vector| {
-                seen.push((tag, offset, to_multi(vector)));
-            });
+            storage
+                .read_vectors::<Random, usize>(keys.iter().copied(), |tag, offset, vector| {
+                    seen.push((tag, offset, to_multi(vector)));
+                })
+                .unwrap();
 
             // Order is not guaranteed (the trait permits parallel reads), so check
             // each callback against its own offset, not its arrival position.
@@ -1665,12 +1518,6 @@ mod tests {
 
             let expected_blob = slot.encoded.concat();
             let blob = storage.get_multi_tq::<Random>(key);
-            // Ranges never straddle a chunk (`fresh_range_start`), so blob
-            // reads always borrow.
-            assert!(
-                matches!(blob, Cow::Borrowed(_)),
-                "{ctx}: blob not borrowed at {i}"
-            );
             assert_eq!(
                 blob.as_ref(),
                 expected_blob.as_slice(),
@@ -1709,7 +1556,7 @@ mod tests {
             .prefix("turbo_multi_model_dst")
             .tempdir()
             .unwrap();
-        let hw = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
         let stopped = AtomicBool::new(false);
 
         let mut model: Vec<Slot> = Vec::new();
@@ -1718,6 +1565,7 @@ mod tests {
             dir.path(),
             dim,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             in_ram,
         )
@@ -1736,7 +1584,7 @@ mod tests {
                 0..=34 => {
                     let multi = random_multi(&mut rng, dim);
                     storage
-                        .insert_vector(count, TypedMultiDenseVectorRef::from(&multi).into(), &hw)
+                        .insert_vector(count, TypedMultiDenseVectorRef::from(&multi).into())
                         .unwrap();
                     model.push(Slot {
                         encoded: oracle.encode_multi(&multi),
@@ -1751,7 +1599,6 @@ mod tests {
                         .insert_vector(
                             k as PointOffsetType,
                             TypedMultiDenseVectorRef::from(&multi).into(),
-                            &hw,
                         )
                         .unwrap();
                     model[k] = Slot {
@@ -1778,6 +1625,7 @@ mod tests {
                         dir.path(),
                         dim,
                         distance,
+                        TQBits::Bits4,
                         MultiVectorConfig::default(),
                         in_ram,
                     )
@@ -1797,6 +1645,7 @@ mod tests {
             dir.path(),
             dim,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             in_ram,
         )
@@ -1809,6 +1658,7 @@ mod tests {
             dst_dir.path(),
             dim,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             false,
         )
@@ -1830,6 +1680,7 @@ mod tests {
             dst_dir.path(),
             dim,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
@@ -1879,21 +1730,18 @@ mod tests {
             .prefix("turbo_multi_files")
             .tempdir()
             .unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
 
         let mut storage = open_appendable_turbo_multi_vector_storage(
             dir.path(),
             DIM,
             distance,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             true,
         )
         .unwrap();
-        insert_all(
-            &mut storage,
-            &make_multi_vectors(DIM, COUNT, SEED),
-            &hw_counter,
-        );
+        insert_all(&mut storage, &make_multi_vectors(DIM, COUNT, SEED));
 
         let vectors_dir = dir.path().join("tq_vectors");
         let offsets_dir = dir.path().join("tq_offsets");
@@ -1949,25 +1797,25 @@ mod tests {
                         .prefix("turbo_multi_score")
                         .tempdir()
                         .unwrap();
-                    let hw_counter = HardwareCounterCell::new();
+                    let _scope = ambient::test_guard();
                     let mut storage = open_appendable_turbo_multi_vector_storage(
                         dir.path(),
                         dim,
                         distance,
+                        TQBits::Bits4,
                         MultiVectorConfig::default(),
                         true,
                     )
                     .unwrap();
                     let inputs = make_multi_vectors(dim, COUNT, seed);
-                    insert_all(&mut storage, &inputs, &hw_counter);
+                    insert_all(&mut storage, &inputs);
 
                     for (q, query) in inputs.iter().enumerate() {
-                        let scorer =
-                            TurboMultiQueryScorer::new(query, &storage, HardwareCounterCell::new());
+                        let scorer = TurboMultiQueryScorer::new(query, &storage);
 
-                        let scores: Vec<ScoreType> = (0..COUNT as PointOffsetType)
-                            .map(|k| scorer.score_stored(k))
-                            .collect();
+                        let ids: Vec<PointOffsetType> = (0..COUNT as PointOffsetType).collect();
+                        let mut scores: Vec<ScoreType> = vec![0.0; COUNT];
+                        scorer.score_stored_batch(&ids, &mut scores).unwrap();
                         let best = (0..COUNT)
                             .max_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap())
                             .unwrap();
@@ -2011,32 +1859,29 @@ mod tests {
             for dim in [32, 128] {
                 for seed in SEEDS {
                     let dir = Builder::new().prefix("turbo_multi_reco").tempdir().unwrap();
-                    let hw_counter = HardwareCounterCell::new();
+                    let _scope = ambient::test_guard();
                     let mut storage = open_appendable_turbo_multi_vector_storage(
                         dir.path(),
                         dim,
                         distance,
+                        TQBits::Bits4,
                         MultiVectorConfig::default(),
                         true,
                     )
                     .unwrap();
                     let inputs = make_multi_vectors(dim, COUNT, seed);
-                    insert_all(&mut storage, &inputs, &hw_counter);
+                    insert_all(&mut storage, &inputs);
 
                     for (q, query) in inputs.iter().enumerate() {
                         let reco = RecoBestScoreQuery::from(RecoQuery::new(
                             vec![query.clone()],
                             Vec::<MultiDenseVectorInternal>::new(),
                         ));
-                        let scorer = TurboMultiCustomQueryScorer::new(
-                            reco,
-                            &storage,
-                            HardwareCounterCell::new(),
-                        );
+                        let scorer = TurboMultiCustomQueryScorer::new(reco, &storage);
 
-                        let scores: Vec<ScoreType> = (0..COUNT as PointOffsetType)
-                            .map(|k| scorer.score_stored(k))
-                            .collect();
+                        let ids: Vec<PointOffsetType> = (0..COUNT as PointOffsetType).collect();
+                        let mut scores: Vec<ScoreType> = vec![0.0; COUNT];
+                        scorer.score_stored_batch(&ids, &mut scores).unwrap();
                         let best = (0..COUNT)
                             .max_by(|&a, &b| scores[a].partial_cmp(&scores[b]).unwrap())
                             .unwrap();

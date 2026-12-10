@@ -3,21 +3,20 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
+use crate::common::ambient;
 use crate::common::bitvec::{BitSlice, BitSliceExt as _, BitVec, bitvec_set_deleted};
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::AccessPattern;
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UserData;
 
 use crate::segment::common::Flusher;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::named_vectors::{CowMultiVector, CowVector};
 use crate::segment::data_types::primitive::PrimitiveVectorElement;
 use crate::segment::data_types::vectors::{TypedMultiDenseVectorRef, VectorElementType, VectorRef};
 use crate::segment::types::{Distance, MultiVectorConfig, VectorStorageDatatype};
-use crate::segment::vector_storage::common::CHUNK_SIZE;
+use crate::segment::vector_storage::multi_dense::appendable_mmap_multi_dense_vector_storage::flattened_to_multi_vector;
 use crate::segment::vector_storage::volatile_chunked_vectors::VolatileChunkedVectors;
 use crate::segment::vector_storage::{
     MultiVectorStorage, MultiVectorStorageRead, VectorOffsetType, VectorStorage, VectorStorageEnum,
@@ -142,11 +141,10 @@ impl<T: PrimitiveVectorElement> VolatileMultiDenseVectorStorage<T> {
         key: PointOffsetType,
         vector: VectorRef,
         is_deleted: bool,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         let multi_vector: TypedMultiDenseVectorRef<VectorElementType> = vector.try_into()?;
         let multi_vector = T::from_float_multivector(CowMultiVector::Borrowed(multi_vector));
-        self.insert_multi_native(key, multi_vector.as_ref(), is_deleted, hw_counter)
+        self.insert_multi_native(key, multi_vector.as_ref(), is_deleted)
     }
 
     /// Insert a multi-vector already in the storage's element type `T`.
@@ -155,15 +153,8 @@ impl<T: PrimitiveVectorElement> VolatileMultiDenseVectorStorage<T> {
         key: PointOffsetType,
         multi_vector: TypedMultiDenseVectorRef<T>,
         is_deleted: bool,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         assert_eq!(multi_vector.dim, self.dim);
-        let multivector_size_in_bytes = std::mem::size_of_val(multi_vector.flattened_vectors);
-        if multivector_size_in_bytes >= CHUNK_SIZE {
-            return Err(OperationError::service_error(format!(
-                "Cannot insert multi vector of size {multivector_size_in_bytes} to the vector storage. It's too large, maximum size is {CHUNK_SIZE}.",
-            )));
-        }
 
         let key_usize = key as usize;
         if key_usize >= self.vectors_metadata.len() {
@@ -175,37 +166,29 @@ impl<T: PrimitiveVectorElement> VolatileMultiDenseVectorStorage<T> {
         metadata.inner_vectors_count = multi_vector.vectors_count();
 
         if multi_vector.vectors_count() > metadata.inner_vector_capacity {
+            // Does not fit its old place, so it is appended to the end
             metadata.inner_vector_capacity = metadata.inner_vectors_count;
             metadata.start = self.vectors.len();
-            let left_keys = self.vectors.get_chunk_left_keys(metadata.start);
-            if multi_vector.vectors_count() > left_keys {
-                metadata.start += left_keys;
-            }
-            self.vectors.insert_many(
-                metadata.start,
-                multi_vector.flattened_vectors,
-                multi_vector.vectors_count(),
-            )?;
-        } else {
-            self.vectors.insert_many(
-                metadata.start,
-                multi_vector.flattened_vectors,
-                multi_vector.vectors_count(),
-            )?;
         }
+
+        self.vectors.insert_many(
+            metadata.start,
+            multi_vector.flattened_vectors,
+            multi_vector.vectors_count(),
+        )?;
 
         self.set_deleted(key, is_deleted);
         Ok(())
     }
 
-    fn get_multi_impl(&self, key: PointOffsetType) -> Option<TypedMultiDenseVectorRef<'_, T>> {
+    fn get_multi_impl(&self, key: PointOffsetType) -> Option<CowMultiVector<'_, T>> {
         let &MultiVectorMetadata {
             start,
             inner_vectors_count,
             ..
         } = self.vectors_metadata.get(key as usize)?;
         let vectors = self.vectors.get_many(start, inner_vectors_count)?;
-        Some(TypedMultiDenseVectorRef::new(vectors, self.dim))
+        Some(flattened_to_multi_vector(vectors, self.dim))
     }
 }
 
@@ -225,17 +208,24 @@ impl<T: PrimitiveVectorElement> MultiVectorStorageRead<T> for VolatileMultiDense
         key: PointOffsetType,
     ) -> Option<CowMultiVector<'_, T>> {
         // No sequential optimizations available for in memory storage.
-        self.get_multi_impl(key).map(CowMultiVector::Borrowed)
+        self.get_multi_impl(key)
     }
 
-    fn for_each_in_batch_multi<F>(&self, keys: &[PointOffsetType], mut callback: F)
+    fn for_each_in_batch_multi<F>(
+        &self,
+        keys: &[PointOffsetType],
+        mut callback: F,
+    ) -> OperationResult<()>
     where
         F: FnMut(usize, TypedMultiDenseVectorRef<'_, T>),
     {
         for (idx, &key) in keys.iter().enumerate() {
-            let vector = self.get_multi_impl(key).expect("multi vector exists");
-            callback(idx, vector);
+            let vector = self.get_multi_impl(key).ok_or_else(|| {
+                OperationError::service_error(format!("multi vector {key} is not readable"))
+            })?;
+            callback(idx, vector.as_ref());
         }
+        Ok(())
     }
 
     fn iterate_inner_vectors(&self) -> impl Iterator<Item = Cow<'_, [T]>> + Clone + Send {
@@ -261,11 +251,9 @@ impl<T: PrimitiveVectorElement> MultiVectorStorage<T> for VolatileMultiDenseVect
         for (other_vector, other_deleted) in other_vectors {
             check_process_stopped(stopped)?;
             let new_id = self.vectors_metadata.len() as PointOffsetType;
-            self.insert_multi_native(
-                new_id,
-                other_vector.as_ref(),
-                other_deleted,
-                &HardwareCounterCell::disposable(), // This function is only used by internal operations
+            ambient::unmeasured(
+                reason("This function is only used by internal operations"),
+                || self.insert_multi_native(new_id, other_vector.as_ref(), other_deleted),
             )?;
         }
         let end_index = self.vectors_metadata.len() as PointOffsetType;
@@ -292,7 +280,7 @@ impl<T: PrimitiveVectorElement> VectorStorageRead for VolatileMultiDenseVectorSt
         VectorStorageDatatype::Float32
     }
 
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         false
     }
 
@@ -332,13 +320,8 @@ impl<T: PrimitiveVectorElement> VectorStorageRead for VolatileMultiDenseVectorSt
 }
 
 impl<T: PrimitiveVectorElement> VectorStorage for VolatileMultiDenseVectorStorage<T> {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
-        self.insert_vector_impl(key, vector, false, hw_counter)
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()> {
+        self.insert_vector_impl(key, vector, false)
     }
 
     fn flusher(&self) -> Flusher {

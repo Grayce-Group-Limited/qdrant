@@ -3,14 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::common::bitvec::{BitSlice, DeletedBitVec};
 use crate::common::fs::{atomic_save_json, clear_disk_cache};
-use crate::common::mmap::{AdviceSetting, MmapSlice, create_and_ensure_length};
+use crate::common::mmap::{AdviceSetting, MmapSlice};
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
     CachedReadFs, OkNotFound, OpenOptions, Populate, SortedBlockIndex, TypedStorage, UniversalRead,
     UniversalReadFs, read_json_via,
 };
 use fs_err as fs;
-use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 
 use super::super::Encodable;
@@ -24,10 +23,8 @@ use crate::segment::index::field_index::deleted_mask::{
     bitor_deleted_mask, deleted_mask_file, preopen_deleted_mask, save_deleted_mask,
 };
 use crate::segment::index::field_index::histogram::Histogram;
-use crate::segment::index::field_index::numeric_point::{Numericable, Point};
-use crate::segment::index::field_index::on_disk_point_to_values::{
-    OnDiskPointToValues, StoredValue,
-};
+use crate::segment::index::field_index::numeric_point::Numericable;
+use crate::segment::index::field_index::on_disk_point_to_values::{OnDiskPointToValues, StoredValue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UniversalNumericIndexConfig {
@@ -71,16 +68,7 @@ where
         )?;
 
         {
-            let pairs_file = create_and_ensure_length(
-                &pairs_path,
-                in_memory_index.map.len() * size_of::<Point<T>>(),
-            )?;
-            let pairs_mmap = unsafe { MmapMut::map_mut(&pairs_file)? };
-            let mut pairs = unsafe { MmapSlice::<Point<T>>::try_from(pairs_mmap)? };
-            for (src, dst) in in_memory_index.map.iter().zip(pairs.iter_mut()) {
-                *dst = *src;
-            }
-
+            let pairs = MmapSlice::create(&pairs_path, in_memory_index.map.into_iter())?;
             SortedBlockIndex::write(&path.join(PAIRS_BLOCK_INDEX_PATH), &pairs)?;
         }
 
@@ -121,29 +109,23 @@ where
     ) -> OperationResult<bool> {
         // Config
         let config_path = path.join(CONFIG_PATH);
-        if fs
-            .schedule_prefetch(&config_path, None, None)
-            .ok_not_found()?
-            .is_none()
-        {
-            // If config doesn't exist, assume the index doesn't exist on disk
+        if !fs.exists(&config_path)? {
             return Ok(false);
         }
+        fs.schedule_open(&config_path, None, None);
 
         // Histogram
-        Histogram::<T>::preopen(fs, path)?;
+        Histogram::<T>::preopen(fs, path);
 
         // Value pairs
         let pairs_path = path.join(PAIRS_PATH);
-        fs.schedule_prefetch(&pairs_path, Some(Self::open_options(populate)), None)?;
+        fs.schedule_open(&pairs_path, Some(Self::open_options(populate)), None);
 
         // Block index over the value pairs; optional, absent on old segments
-        let _ = fs
-            .schedule_prefetch(&path.join(PAIRS_BLOCK_INDEX_PATH), None, None)
-            .ok_not_found()?;
+        fs.schedule_open(&path.join(PAIRS_BLOCK_INDEX_PATH), None, None);
 
         // Point to values
-        OnDiskPointToValues::<T, S>::preopen(fs, path, populate)?;
+        OnDiskPointToValues::<T, S>::preopen(fs, path, populate);
 
         // "No values" mask
         preopen_deleted_mask(
@@ -151,7 +133,7 @@ where
             path,
             DELETED_PATH,
             Self::open_options(Populate::PreferBackground),
-        )?;
+        );
 
         Ok(true)
     }
@@ -215,6 +197,7 @@ where
             histogram,
             max_values_per_point: config.max_values_per_point,
             compact_deleted_mask,
+            cold: !populate.to_bool::<S>(),
         }))
     }
 }
@@ -294,6 +277,7 @@ where
             histogram: _,
             max_values_per_point: _,
             compact_deleted_mask,
+            cold: _,
         } = self;
         let Storage {
             deleted: _,
@@ -321,6 +305,7 @@ where
             histogram,
             max_values_per_point: _,
             compact_deleted_mask: _,
+            cold: _,
         } = self;
 
         histogram.ram_usage_bytes() + storage.ram_usage_bytes()

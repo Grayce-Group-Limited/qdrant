@@ -1,5 +1,3 @@
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::MmapFile;
 
@@ -43,7 +41,6 @@ impl PayloadFieldIndexRead for ImmutableNullIndex {
     fn filter<'a>(
         &'a self,
         condition: &'a FieldCondition,
-        _hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
         read_ops::filter(self, condition)
     }
@@ -52,7 +49,6 @@ impl PayloadFieldIndexRead for ImmutableNullIndex {
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<CardinalityEstimation>> {
         read_ops::estimate_cardinality(self, condition)
     }
@@ -71,9 +67,7 @@ impl PayloadFieldIndexRead for ImmutableNullIndex {
     fn condition_checker<'a>(
         &'a self,
         condition: &FieldCondition,
-        hw_acc: HwMeasurementAcc,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        Ok(read_ops::condition_checker(self, condition, hw_acc)
-            .map(ConditionCheckerEnum::NullImmutable))
+        Ok(read_ops::condition_checker(self, condition).map(ConditionCheckerEnum::NullImmutable))
     }
 }

@@ -1,9 +1,9 @@
+use std::sync::atomic::AtomicBool;
+
 use crate::common::condition_checker::{
     CheckItem, ConditionChecker, ConstantConditionChecker, Partitioner, Rest, Select,
 };
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::types::PointOffsetType;
+use crate::common::types::{PointOffsetType, ScoredPointOffset};
 use crate::common::universal_io::UserData;
 use serde_json::Value;
 
@@ -13,13 +13,14 @@ use super::inverted_index::{ParsedQuery, TokenId};
 use super::tokenizers::Tokenizer;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::index::condition_checker::ConditionCheckerEnum;
+use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
 use crate::segment::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };
 use crate::segment::index::payload_config::StorageType;
 use crate::segment::types::{
-    FieldCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchText,
-    MatchTextAny, MatchValue, PayloadKeyType,
+    FieldCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchSubstring,
+    MatchText, MatchTextAny, MatchValue, PayloadKeyType,
 };
 
 impl FullTextIndexRead for FullTextIndex {
@@ -47,11 +48,61 @@ impl FullTextIndexRead for FullTextIndex {
         }
     }
 
+    fn document_count(&self) -> usize {
+        match self {
+            Self::Mutable(index) => index.document_count(),
+            Self::Immutable(index) => index.document_count(),
+            Self::OnDisk(index) => index.document_count(),
+        }
+    }
+
     fn values_count(&self, point_id: PointOffsetType) -> usize {
         match self {
             Self::Mutable(index) => index.values_count(point_id),
             Self::Immutable(index) => index.values_count(point_id),
             Self::OnDisk(index) => index.values_count(point_id),
+        }
+    }
+
+    fn doc_len_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        f: impl FnMut(usize, Option<u32>),
+    ) -> OperationResult<()> {
+        match self {
+            Self::Mutable(index) => index.doc_len_batch(point_ids, f),
+            Self::Immutable(index) => index.doc_len_batch(point_ids, f),
+            Self::OnDisk(index) => index.doc_len_batch(point_ids, f),
+        }
+    }
+
+    fn posting_len(&self, token_id: TokenId) -> OperationResult<Option<usize>> {
+        match self {
+            Self::Mutable(index) => index.posting_len(token_id),
+            Self::Immutable(index) => index.posting_len(token_id),
+            Self::OnDisk(index) => index.posting_len(token_id),
+        }
+    }
+
+    fn score_bm25(
+        &self,
+        query: &Bm25Query,
+        accept: &Bm25Accept<'_>,
+        limit: usize,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<Vec<ScoredPointOffset>> {
+        match self {
+            Self::Mutable(index) => index.score_bm25(query, accept, limit, is_stopped),
+            Self::Immutable(index) => index.score_bm25(query, accept, limit, is_stopped),
+            Self::OnDisk(index) => index.score_bm25(query, accept, limit, is_stopped),
+        }
+    }
+
+    fn total_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Mutable(index) => index.total_tokens(),
+            Self::Immutable(index) => index.total_tokens(),
+            Self::OnDisk(index) => index.total_tokens(),
         }
     }
 
@@ -66,25 +117,23 @@ impl FullTextIndexRead for FullTextIndex {
     fn for_each_token_id<'a, U: UserData>(
         &self,
         iter: impl Iterator<Item = (U, &'a str)>,
-        hw_counter: &HardwareCounterCell,
         f: impl FnMut(U, Option<TokenId>),
     ) -> OperationResult<()> {
         match self {
-            Self::Mutable(index) => index.for_each_token_id(iter, hw_counter, f),
-            Self::Immutable(index) => index.for_each_token_id(iter, hw_counter, f),
-            Self::OnDisk(index) => index.for_each_token_id(iter, hw_counter, f),
+            Self::Mutable(index) => index.for_each_token_id(iter, f),
+            Self::Immutable(index) => index.for_each_token_id(iter, f),
+            Self::OnDisk(index) => index.for_each_token_id(iter, f),
         }
     }
 
     fn filter_query<'a>(
         &'a self,
         query: ParsedQuery,
-        hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>> {
         match self {
-            Self::Mutable(index) => index.filter_query(query, hw_counter),
-            Self::Immutable(index) => index.filter_query(query, hw_counter),
-            Self::OnDisk(index) => index.filter_query(query, hw_counter),
+            Self::Mutable(index) => index.filter_query(query),
+            Self::Immutable(index) => index.filter_query(query),
+            Self::OnDisk(index) => index.filter_query(query),
         }
     }
 
@@ -92,14 +141,11 @@ impl FullTextIndexRead for FullTextIndex {
         &self,
         query: &ParsedQuery,
         condition: &FieldCondition,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<CardinalityEstimation> {
         match self {
-            Self::Mutable(index) => index.estimate_query_cardinality(query, condition, hw_counter),
-            Self::Immutable(index) => {
-                index.estimate_query_cardinality(query, condition, hw_counter)
-            }
-            Self::OnDisk(index) => index.estimate_query_cardinality(query, condition, hw_counter),
+            Self::Mutable(index) => index.estimate_query_cardinality(query, condition),
+            Self::Immutable(index) => index.estimate_query_cardinality(query, condition),
+            Self::OnDisk(index) => index.estimate_query_cardinality(query, condition),
         }
     }
 
@@ -153,11 +199,11 @@ impl FullTextIndexRead for FullTextIndex {
         }
     }
 
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         match self {
-            Self::Mutable(index) => FullTextIndexRead::is_on_disk(index),
-            Self::Immutable(index) => FullTextIndexRead::is_on_disk(index),
-            Self::OnDisk(index) => FullTextIndexRead::is_on_disk(index),
+            Self::Mutable(index) => FullTextIndexRead::is_cold(index),
+            Self::Immutable(index) => FullTextIndexRead::is_cold(index),
+            Self::OnDisk(index) => FullTextIndexRead::is_cold(index),
         }
     }
 }
@@ -170,17 +216,15 @@ impl PayloadFieldIndexRead for FullTextIndex {
     fn filter<'a>(
         &'a self,
         condition: &'a FieldCondition,
-        hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
-        filter(self, condition, hw_counter)
+        filter(self, condition)
     }
 
     fn estimate_cardinality(
         &self,
         condition: &FieldCondition,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<CardinalityEstimation>> {
-        estimate_cardinality(self, condition, hw_counter)
+        estimate_cardinality(self, condition)
     }
 
     fn for_each_payload_block(
@@ -195,23 +239,16 @@ impl PayloadFieldIndexRead for FullTextIndex {
     fn condition_checker<'a>(
         &'a self,
         condition: &FieldCondition,
-        hw_acc: HwMeasurementAcc,
     ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
-        condition_checker(
-            self,
-            condition,
-            hw_acc,
-            ConditionCheckerEnum::FullTextWritable,
-        )
+        condition_checker(self, condition, ConditionCheckerEnum::FullTextWritable)
     }
 
     fn special_check_condition(
         &self,
         condition: &FieldCondition,
         payload_value: &Value,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<bool>> {
-        special_check_condition(self, condition, payload_value, hw_counter)
+        special_check_condition(self, condition, payload_value)
     }
 }
 
@@ -220,12 +257,11 @@ impl FullTextIndex {
     pub fn query<'a>(
         &'a self,
         query: &'a str,
-        hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>> {
-        let Some(parsed_query) = self.parse_text_query(query, hw_counter)? else {
+        let Some(parsed_query) = self.parse_text_query(query)? else {
             return Ok(Box::new(std::iter::empty()));
         };
-        self.filter_query(parsed_query, hw_counter)
+        self.filter_query(parsed_query)
     }
 }
 
@@ -234,19 +270,20 @@ impl FullTextIndex {
 pub fn filter<'a, T: FullTextIndexRead>(
     index: &'a T,
     condition: &FieldCondition,
-    hw_counter: &'a HardwareCounterCell,
 ) -> OperationResult<Option<Box<dyn Iterator<Item = PointOffsetType> + 'a>>> {
     let Some(r#match) = &condition.r#match else {
         return Ok(None);
     };
 
     let parsed_query_opt = match r#match {
-        Match::Text(MatchText { text }) => index.parse_text_query(text, hw_counter),
-        Match::Phrase(MatchPhrase { phrase }) => index.parse_phrase_query(phrase, hw_counter),
-        Match::TextAny(MatchTextAny { text_any }) => {
-            index.parse_text_any_query(text_any, hw_counter)
-        }
-        Match::Value(_) | Match::Any(_) | Match::Except(_) | Match::Prefix(_) => {
+        Match::Text(MatchText { text }) => index.parse_text_query(text),
+        Match::Phrase(MatchPhrase { phrase }) => index.parse_phrase_query(phrase),
+        Match::TextAny(MatchTextAny { text_any }) => index.parse_text_any_query(text_any),
+        Match::Value(_)
+        | Match::Any(_)
+        | Match::Except(_)
+        | Match::Prefix(_)
+        | Match::Substring(_) => {
             return Ok(None);
         }
     }?;
@@ -255,26 +292,27 @@ pub fn filter<'a, T: FullTextIndexRead>(
         return Ok(Some(Box::new(std::iter::empty())));
     };
 
-    Ok(Some(index.filter_query(parsed_query, hw_counter)?))
+    Ok(Some(index.filter_query(parsed_query)?))
 }
 
 /// Body for [`PayloadFieldIndexRead::estimate_cardinality`]. Shared.
 pub fn estimate_cardinality<T: FullTextIndexRead>(
     index: &T,
     condition: &FieldCondition,
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<Option<CardinalityEstimation>> {
     let Some(r#match) = &condition.r#match else {
         return Ok(None);
     };
 
     let parsed_query_opt = match r#match {
-        Match::Text(MatchText { text }) => index.parse_text_query(text, hw_counter),
-        Match::Phrase(MatchPhrase { phrase }) => index.parse_phrase_query(phrase, hw_counter),
-        Match::TextAny(MatchTextAny { text_any }) => {
-            index.parse_text_any_query(text_any, hw_counter)
-        }
-        Match::Value(_) | Match::Any(_) | Match::Except(_) | Match::Prefix(_) => {
+        Match::Text(MatchText { text }) => index.parse_text_query(text),
+        Match::Phrase(MatchPhrase { phrase }) => index.parse_phrase_query(phrase),
+        Match::TextAny(MatchTextAny { text_any }) => index.parse_text_any_query(text_any),
+        Match::Value(_)
+        | Match::Any(_)
+        | Match::Except(_)
+        | Match::Prefix(_)
+        | Match::Substring(_) => {
             return Ok(None);
         }
     }?;
@@ -283,11 +321,9 @@ pub fn estimate_cardinality<T: FullTextIndexRead>(
         return Ok(Some(CardinalityEstimation::exact(0)));
     };
 
-    Ok(Some(index.estimate_query_cardinality(
-        &parsed_query,
-        condition,
-        hw_counter,
-    )?))
+    Ok(Some(
+        index.estimate_query_cardinality(&parsed_query, condition)?,
+    ))
 }
 
 /// Body for [`PayloadFieldIndexRead::for_each_payload_block`]. Shared.
@@ -304,7 +340,6 @@ pub fn for_each_payload_block<T: FullTextIndexRead>(
 pub fn condition_checker<'a, T: FullTextIndexRead>(
     index: &'a T,
     condition: &FieldCondition,
-    hw_acc: HwMeasurementAcc,
     to_enum: impl FnOnce(FullTextConditionChecker<'a, T>) -> ConditionCheckerEnum<'a>,
 ) -> OperationResult<Option<ConditionCheckerEnum<'a>>> {
     // Destructure explicitly (no `..`) so a new field added to
@@ -324,7 +359,6 @@ pub fn condition_checker<'a, T: FullTextIndexRead>(
     let Some(cond_match) = r#match.as_ref() else {
         return Ok(None);
     };
-    let hw_counter = hw_acc.get_counter_cell();
 
     // FullTextIndex serves Text / TextAny / Phrase only. Other
     // Match variants are explicitly listed so a new `Match`
@@ -336,13 +370,14 @@ pub fn condition_checker<'a, T: FullTextIndexRead>(
         Match::Value(MatchValue { value: _ })
         | Match::Any(MatchAny { any: _ })
         | Match::Except(MatchExcept { except: _ })
-        | Match::Prefix(MatchPrefix { prefix: _ }) => return Ok(None),
+        | Match::Prefix(MatchPrefix { prefix: _ })
+        | Match::Substring(MatchSubstring { substring: _ }) => return Ok(None),
     };
 
     let query_opt = match query_type {
-        PayloadMatchQueryType::Phrase => index.parse_phrase_query(text, &hw_counter),
-        PayloadMatchQueryType::Text => index.parse_text_query(text, &hw_counter),
-        PayloadMatchQueryType::TextAny => index.parse_text_any_query(text, &hw_counter),
+        PayloadMatchQueryType::Phrase => index.parse_phrase_query(text),
+        PayloadMatchQueryType::Text => index.parse_text_query(text),
+        PayloadMatchQueryType::TextAny => index.parse_text_any_query(text),
     }?;
 
     let Some(parsed_query) = query_opt else {
@@ -390,27 +425,26 @@ pub fn special_check_condition<T: FullTextIndexRead>(
     index: &T,
     condition: &FieldCondition,
     payload_value: &serde_json::Value,
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<Option<bool>> {
     Ok(match &condition.r#match {
-        Some(Match::Text(MatchText { text })) => Some(index.check_payload_match(
-            payload_value,
-            text,
-            PayloadMatchQueryType::Text,
-            hw_counter,
-        )?),
-        Some(Match::Phrase(MatchPhrase { phrase })) => Some(index.check_payload_match(
-            payload_value,
-            phrase,
-            PayloadMatchQueryType::Phrase,
-            hw_counter,
-        )?),
+        Some(Match::Text(MatchText { text })) => {
+            Some(index.check_payload_match(payload_value, text, PayloadMatchQueryType::Text)?)
+        }
+        Some(Match::Phrase(MatchPhrase { phrase })) => {
+            Some(index.check_payload_match(payload_value, phrase, PayloadMatchQueryType::Phrase)?)
+        }
         Some(Match::TextAny(MatchTextAny { text_any })) => Some(index.check_payload_match(
             payload_value,
             text_any,
             PayloadMatchQueryType::TextAny,
-            hw_counter,
         )?),
-        Some(Match::Value(_) | Match::Any(_) | Match::Except(_) | Match::Prefix(_)) | None => None,
+        Some(
+            Match::Value(_)
+            | Match::Any(_)
+            | Match::Except(_)
+            | Match::Prefix(_)
+            | Match::Substring(_),
+        )
+        | None => None,
     })
 }

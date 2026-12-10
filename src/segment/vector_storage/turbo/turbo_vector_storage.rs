@@ -15,43 +15,39 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::common::bitvec::BitSlice;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::types::{PointOffsetType, ScoreType};
 #[cfg(target_os = "linux")]
 use crate::common::universal_io::{IoUringFile, IoUringFs};
 use crate::common::universal_io::{MmapFile, MmapFs, Populate, UniversalRead, UserData};
-use crate::quantization::EncodedStorage;
-use crate::quantization::turboquant::EncodedQueryTQ;
 use crate::quantization::turboquant::quantization::TurboQuantizer;
+use crate::quantization::turboquant::{EncodedQueryTQ, TQBits};
 
 use super::shared::{self, DELETED_DIR_PATH, VECTORS_PATH};
+use super::turbo_vectors::TurboVectorBlob;
 use crate::segment::common::Flusher;
+use crate::segment::common::flags::FlagsMode;
 use crate::segment::common::flags::bitvec_flags::BitvecFlags;
-use crate::segment::common::flags::dynamic_stored_flags::DynamicStoredFlags;
 use crate::segment::common::io_uring::{IoUringFallback, use_io_uring};
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::named_vectors::CowVector;
-use crate::segment::data_types::vectors::{DenseVector, VectorElementType, VectorRef};
-use crate::segment::types::{Distance, Memory, VectorStorageDatatype};
+use crate::segment::data_types::vectors::{DenseVector, VectorRef};
+use crate::segment::index::hnsw_index::HnswGraph;
+use crate::segment::types::{Distance, IoBackend, Memory, VectorStorageDatatype};
+use crate::segment::vector_storage::common::error_immutable_insert;
+use crate::segment::vector_storage::graph_vectors::GraphVectors;
 use crate::segment::vector_storage::quantized::quantized_storage::QuantizedStorage;
 use crate::segment::vector_storage::{
     DenseTQVectorStorage, DenseTQVectorStorageRead, TurboScoring, VectorStorage, VectorStorageEnum,
     VectorStorageRead,
 };
 
-/// Single-file TurboQuant dense vector storage over a [`UniversalRead`] backend
-/// `S` (mmap by default, io_uring on Linux). Non-appendable data, mutable
-/// deletions.
-pub struct TurboVectorStorageImpl<S: UniversalRead = MmapFile> {
-    /// Single-file encoded vectors, read through `S`.
-    storage: QuantizedStorage<S>,
-
-    /// The filesystem `storage` was opened through, needed to re-open it after a
-    /// bulk append in [`DenseTQVectorStorage::update_from`].
-    fs: S::Fs,
+/// Single-file TurboQuant dense vector storage over the encoded-vector blob `B`
+/// — for now only its own file, read through mmap or io_uring. Non-appendable
+/// data, mutable deletions.
+pub struct TurboVectorStorageImpl<B: TurboVectorBlob> {
+    /// Encoded vectors.
+    storage: B,
 
     /// Quantizer used to de/quantize.
     quantizer: TurboQuantizer,
@@ -60,15 +56,13 @@ pub struct TurboVectorStorageImpl<S: UniversalRead = MmapFile> {
     deleted: BitvecFlags<MmapFile>,
     /// Number of vectors currently flagged as deleted.
     deleted_count: usize,
+    /// Whether the vectors were opened without populating.
+    cold: bool,
 
     /// Distance used for scoring / query preprocessing.
     distance: Distance,
     /// Original (un-padded) vector dimensionality.
     dim: usize,
-
-    /// Reusable scratch buffer for the padded, rotated working vector that
-    /// `TurboQuantizer::quantize` writes into. Sized to the padded dimension.
-    quantization_buffer: Vec<f64>,
 }
 
 /// Open (create-or-load) a single-file TurboQuant vector storage (non-appendable),
@@ -79,12 +73,20 @@ pub fn open_turbo_vector_storage(
     path: &Path,
     dim: usize,
     distance: Distance,
+    bits: TQBits,
     memory: Memory,
 ) -> OperationResult<VectorStorageEnum> {
     // Like the immutable dense storages: no feature flag of its own, and predates the setting.
     let with_uring = use_io_uring(IoUringFallback::AsyncScorer, memory, true);
 
-    open_turbo_vector_storage_with_uring(path, dim, distance, memory.populate_on_open(), with_uring)
+    open_turbo_vector_storage_with_uring(
+        path,
+        dim,
+        distance,
+        bits,
+        memory.populate_on_open(),
+        with_uring,
+    )
 }
 
 /// [`open_turbo_vector_storage`] with an explicit backend choice instead of the
@@ -94,6 +96,7 @@ pub fn open_turbo_vector_storage_with_uring(
     path: &Path,
     dim: usize,
     distance: Distance,
+    bits: TQBits,
     populate: bool,
     with_uring: bool,
 ) -> OperationResult<VectorStorageEnum> {
@@ -102,7 +105,9 @@ pub fn open_turbo_vector_storage_with_uring(
 
     #[cfg(target_os = "linux")]
     if with_uring {
-        match TurboVectorStorageImpl::<IoUringFile>::open_uring(path, dim, distance, populate) {
+        match TurboVectorStorageImpl::<QuantizedStorage<IoUringFile>>::open_uring(
+            path, dim, distance, bits, populate,
+        ) {
             Ok(storage) => return Ok(VectorStorageEnum::DenseTurboUring(Box::new(storage))),
             Err(err) => {
                 log::error!("Failed to open io_uring based TurboQuant storage: {err}");
@@ -110,82 +115,107 @@ pub fn open_turbo_vector_storage_with_uring(
         }
     }
 
-    let storage = TurboVectorStorageImpl::<MmapFile>::open_mmap(path, dim, distance, populate)?;
+    let storage = TurboVectorStorageImpl::<QuantizedStorage<MmapFile>>::open_mmap(
+        path, dim, distance, bits, populate,
+    )?;
     Ok(VectorStorageEnum::DenseTurboMemmap(Box::new(storage)))
 }
 
-impl TurboVectorStorageImpl<MmapFile> {
+impl TurboVectorStorageImpl<QuantizedStorage<MmapFile>> {
     /// Open (create-or-load) the mem-mapped single-file backend.
     pub fn open_mmap(
         path: &Path,
         dim: usize,
         distance: Distance,
+        bits: TQBits,
         populate: bool,
     ) -> OperationResult<Self> {
-        let quantizer = shared::build_quantizer(dim, distance);
+        let quantizer = shared::build_quantizer(dim, distance, bits);
         let storage = QuantizedStorage::<MmapFile>::open(
             &MmapFs,
             &path.join(VECTORS_PATH),
             quantizer.quantized_size(),
             populate,
         )?;
-        Self::finalize(storage, MmapFs, quantizer, path, dim, distance, populate)
+        Self::finalize(storage, quantizer, path, dim, distance, !populate)
     }
 }
 
 #[cfg(target_os = "linux")]
-impl TurboVectorStorageImpl<IoUringFile> {
+impl TurboVectorStorageImpl<QuantizedStorage<IoUringFile>> {
     /// Open (create-or-load) the single-file io_uring backend.
     pub fn open_uring(
         path: &Path,
         dim: usize,
         distance: Distance,
+        bits: TQBits,
         populate: bool,
     ) -> OperationResult<Self> {
-        let quantizer = shared::build_quantizer(dim, distance);
+        let quantizer = shared::build_quantizer(dim, distance, bits);
         let storage = QuantizedStorage::<IoUringFile>::open(
             &IoUringFs,
             &path.join(VECTORS_PATH),
             quantizer.quantized_size(),
             populate,
         )?;
-        Self::finalize(storage, IoUringFs, quantizer, path, dim, distance, populate)
+        Self::finalize(storage, quantizer, path, dim, distance, !populate)
     }
 }
 
-impl<S: UniversalRead> TurboVectorStorageImpl<S> {
+impl<S: UniversalRead> TurboVectorStorageImpl<GraphVectors<u8, S>> {
+    pub fn open_graph(
+        graph: HnswGraph<S>,
+        path: &Path,
+        dim: usize,
+        distance: Distance,
+        bits: TQBits,
+    ) -> OperationResult<Self> {
+        let cold = graph.is_cold();
+        let quantizer = shared::build_quantizer(dim, distance, bits);
+        let storage = GraphVectors::new(graph, quantizer.quantized_size())?;
+        Self::finalize(storage, quantizer, path, dim, distance, cold)
+    }
+
+    pub fn io_backend(&self) -> Option<IoBackend> {
+        self.storage.graph().io_backend()
+    }
+
+    pub fn hnsw_graph(&self) -> &HnswGraph<S> {
+        self.storage.graph()
+    }
+}
+
+impl<B: TurboVectorBlob> TurboVectorStorageImpl<B> {
     /// Shared tail of the backend-specific `open_*` constructors: open the
     /// deletion flags and assemble the storage.
+    ///
+    /// `cold` is whether `storage` was opened without populating, which the
+    /// deletion flags follow and [`VectorStorage::is_cold`] reports.
     fn finalize(
-        storage: QuantizedStorage<S>,
-        fs: S::Fs,
+        storage: B,
         quantizer: TurboQuantizer,
         path: &Path,
         dim: usize,
         distance: Distance,
-        populate: bool,
+        cold: bool,
     ) -> OperationResult<Self> {
         fs_err::create_dir_all(path)?;
-        let deleted = BitvecFlags::new(
+        let deleted = BitvecFlags::open_or_create(
             MmapFs,
-            DynamicStoredFlags::open(
-                &MmapFs,
-                &path.join(DELETED_DIR_PATH),
-                Populate::from(populate),
-            )?,
+            &path.join(DELETED_DIR_PATH),
+            FlagsMode::from_feature_flags(),
+            Populate::from(!cold),
         )?;
         let deleted_count = deleted.count_trues();
-        let quantization_buffer = vec![0.0; quantizer.get_padded_dim()];
 
         Ok(Self {
             storage,
-            fs,
             quantizer,
             deleted,
             deleted_count,
+            cold,
             distance,
             dim,
-            quantization_buffer,
         })
     }
 
@@ -203,30 +233,18 @@ impl<S: UniversalRead> TurboVectorStorageImpl<S> {
 
     /// Drop the disk cache for the encoded vectors and deleted flags.
     pub fn clear_cache(&self) -> OperationResult<()> {
-        self.storage.clear_cache();
+        self.storage.clear_cache()?;
         self.deleted.clear_cache()?;
         Ok(())
     }
 
-    /// Upsert one vector from its already-encoded TurboQuant bytes, verbatim.
-    /// The single-file backend is not appendable, so `upsert_vector` rejects the
-    /// write with an unsupported error and nothing is mutated.
+    #[expect(clippy::unused_self)]
     pub(crate) fn insert_tq_bytes(
-        &mut self,
-        key: PointOffsetType,
-        bytes: &[u8],
-        hw_counter: &HardwareCounterCell,
+        &self,
+        _key: PointOffsetType,
+        _bytes: &[u8],
     ) -> OperationResult<()> {
-        let expected_size = self.quantizer.quantized_size();
-        if bytes.len() != expected_size {
-            return Err(OperationError::malformed_vector_blob(format!(
-                "Malformed dense TQ blob of {} bytes, expected {expected_size}",
-                bytes.len(),
-            )));
-        }
-        self.storage.upsert_vector(key, bytes, hw_counter)?;
-        self.set_deleted(key, false);
-        Ok(())
+        Err(error_immutable_insert())
     }
 
     /// Set the deleted flag for `key`, keeping `deleted_count` in sync, and
@@ -269,7 +287,7 @@ impl<S: UniversalRead> TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> std::fmt::Debug for TurboVectorStorageImpl<S> {
+impl<B: TurboVectorBlob> std::fmt::Debug for TurboVectorStorageImpl<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurboVectorStorageImpl")
             .field("dim", &self.dim)
@@ -280,7 +298,7 @@ impl<S: UniversalRead> std::fmt::Debug for TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> VectorStorageRead for TurboVectorStorageImpl<S> {
+impl<B: TurboVectorBlob> VectorStorageRead for TurboVectorStorageImpl<B> {
     fn size_of_available_vectors_in_bytes(&self) -> usize {
         self.available_vector_count() * self.quantized_vector_size()
     }
@@ -290,11 +308,11 @@ impl<S: UniversalRead> VectorStorageRead for TurboVectorStorageImpl<S> {
     }
 
     fn datatype(&self) -> VectorStorageDatatype {
-        VectorStorageDatatype::Turbo4
+        shared::storage_datatype(&self.quantizer)
     }
 
-    fn is_on_disk(&self) -> bool {
-        self.storage.is_on_disk()
+    fn is_cold(&self) -> bool {
+        self.cold
     }
 
     fn total_vector_count(&self) -> usize {
@@ -313,7 +331,7 @@ impl<S: UniversalRead> VectorStorageRead for TurboVectorStorageImpl<S> {
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         let (user_data, point_offsets): (Vec<U>, Vec<PointOffsetType>) = keys.into_iter().unzip();
 
         self.storage
@@ -321,7 +339,6 @@ impl<S: UniversalRead> VectorStorageRead for TurboVectorStorageImpl<S> {
                 let vector = shared::dequantize_vector(&self.quantizer, self.dim, bytes);
                 callback(user_data[idx], point_offsets[idx], vector);
             })
-            .expect("read TQ vectors");
     }
 
     fn get_vector_opt<P: AccessPattern>(&self, key: PointOffsetType) -> Option<CowVector<'_>> {
@@ -350,22 +367,9 @@ impl<S: UniversalRead> VectorStorageRead for TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> VectorStorage for TurboVectorStorageImpl<S> {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
-        let dense: &[VectorElementType] = vector.try_into()?;
-        let quantized = self
-            .quantizer
-            .quantize(dense, &mut self.quantization_buffer);
-        // The single-file backend is not appendable: `upsert_vector` returns the
-        // "unsupported" error, matching the immutable dense storage.
-        self.storage.upsert_vector(key, &quantized, hw_counter)?;
-        self.set_deleted(key, false);
-        Ok(())
+impl<B: TurboVectorBlob> VectorStorage for TurboVectorStorageImpl<B> {
+    fn insert_vector(&mut self, _key: PointOffsetType, _vector: VectorRef) -> OperationResult<()> {
+        Err(error_immutable_insert())
     }
 
     fn flusher(&self) -> Flusher {
@@ -386,7 +390,7 @@ impl<S: UniversalRead> VectorStorage for TurboVectorStorageImpl<S> {
     }
 
     fn immutable_files(&self) -> Vec<PathBuf> {
-        self.storage.immutable_files()
+        self.storage.files()
     }
 
     fn delete_vector(&mut self, key: PointOffsetType) -> OperationResult<bool> {
@@ -394,13 +398,23 @@ impl<S: UniversalRead> VectorStorage for TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> TurboScoring for TurboVectorStorageImpl<S> {
+impl<B: TurboVectorBlob> TurboScoring for TurboVectorStorageImpl<B> {
     fn preprocess_query(&self, query: DenseVector) -> EncodedQueryTQ {
         Self::preprocess_query(self, query)
     }
 
     fn score_query_bytes(&self, query: &EncodedQueryTQ, bytes: &[u8]) -> ScoreType {
         Self::score_query_bytes(self, query, bytes)
+    }
+
+    fn score_query_batch(
+        &self,
+        query: &EncodedQueryTQ,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.storage
+            .score_query_batch(&self.quantizer, self.distance, query, ids, scores)
     }
 
     fn score_internal_encoded(
@@ -416,7 +430,7 @@ impl<S: UniversalRead> TurboScoring for TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> DenseTQVectorStorageRead for TurboVectorStorageImpl<S> {
+impl<B: TurboVectorBlob> DenseTQVectorStorageRead for TurboVectorStorageImpl<B> {
     fn vector_dim(&self) -> usize {
         self.dim
     }
@@ -464,10 +478,19 @@ impl<S: UniversalRead> DenseTQVectorStorageRead for TurboVectorStorageImpl<S> {
     }
 }
 
-impl<S: UniversalRead> DenseTQVectorStorage for TurboVectorStorageImpl<S> {
-    /// Bulk-append already-encoded vectors: write the encoded bytes to the file,
-    /// then re-open the storage through `fs` so reads observe the appended
-    /// vectors (mirrors `DenseVectorStorageImpl::update_from`).
+impl<S: UniversalRead> DenseTQVectorStorage for TurboVectorStorageImpl<GraphVectors<u8, S>> {
+    fn update_from<'a>(
+        &mut self,
+        _other_vectors: &mut impl Iterator<Item = (Cow<'a, [u8]>, bool)>,
+        _stopped: &AtomicBool,
+    ) -> OperationResult<Range<PointOffsetType>> {
+        Err(OperationError::service_error(
+            "Cannot merge into a graph-backed vector storage",
+        ))
+    }
+}
+
+impl<S: UniversalRead> DenseTQVectorStorage for TurboVectorStorageImpl<QuantizedStorage<S>> {
     fn update_from<'a>(
         &mut self,
         other_vectors: &mut impl Iterator<Item = (Cow<'a, [u8]>, bool)>,
@@ -493,7 +516,7 @@ impl<S: UniversalRead> DenseTQVectorStorage for TurboVectorStorageImpl<S> {
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?;
         file.sync_data()?;
-        self.storage.reload(&self.fs)?;
+        self.storage.reload()?;
 
         for key in deleted_offsets {
             self.set_deleted(key, true);

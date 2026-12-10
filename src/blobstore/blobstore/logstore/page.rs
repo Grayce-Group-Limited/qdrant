@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use ahash::{HashMap, HashSet};
 use crate::common::generic_consts::AccessPattern;
 use crate::common::mmap::{Advice, AdviceSetting};
 use crate::common::universal_io::{
-    CachedReadFs, IsNotFound, OpenOptions, Populate, ReadPipeline, ReadRange, UniversalAppend,
-    UniversalIoError, UniversalRead, UniversalReadFileOps, UniversalReadFs, UniversalWriteFileOps,
-    UserData,
+    CachedReadFs, IsNotFound, OpenOptions, Populate, PreloadFuture, ReadPipeline, ReadRange,
+    UniversalAppend, UniversalIoError, UniversalRead, UniversalReadFs, UniversalWriteFs, UserData,
 };
-use ahash::{HashMap, HashSet};
 
 use crate::blobstore::Result;
 use crate::blobstore::blobstore::Flusher;
@@ -61,11 +60,11 @@ impl<S: UniversalRead> AppendOnlyPages<S> {
             if !page_files.contains(&path) {
                 break;
             }
-            fs.schedule_prefetch(
+            fs.schedule_open(
                 &path,
                 Some(AppendOnlyPage::<S>::open_options(populate, false)),
                 None,
-            )?;
+            );
         }
         Ok(())
     }
@@ -210,7 +209,11 @@ impl<S: UniversalRead> AppendOnlyPages<S> {
 
     /// Reload the pages from "disk", making newly appended value data visible to reads and the
     /// reported storage size.
-    pub(super) fn live_reload(&mut self, fs: &S::Fs, populate: Populate) -> Result<()> {
+    pub(super) fn live_reload<Fs: UniversalReadFs<File = S>>(
+        &mut self,
+        fs: &Fs,
+        populate: Populate,
+    ) -> Result<()> {
         let page_list: HashMap<_, _> = fs
             .list_files(&self.dir.join(PAGE_FILE_NAME_PREFIX))?
             .into_iter()
@@ -262,13 +265,49 @@ impl<S: UniversalRead> AppendOnlyPages<S> {
         }
         Ok(())
     }
+
+    pub(crate) fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+        populate: Populate,
+    ) -> Result<Vec<PreloadFuture>> {
+        let page_list: HashMap<_, _> = fs
+            .list_files(&self.dir.join(PAGE_FILE_NAME_PREFIX))?
+            .into_iter()
+            .map(|listed| (listed.path, listed.size))
+            .collect();
+
+        let mut futs = Vec::new();
+
+        // Reload pages
+        for page in &self.pages {
+            futs.push(page.live_preload(fs)?);
+        }
+
+        // Load new pages
+        for page_id in self.pages.len() as PageId.. {
+            let path = page_file_name(&self.dir, page_id);
+            if !page_list.contains_key(&path) {
+                break;
+            }
+            fs.schedule_open(
+                &path,
+                Some(AppendOnlyPage::<S>::open_options(populate, false)),
+                None,
+            );
+        }
+        Ok(futs)
+    }
 }
 
 impl<S: UniversalAppend> AppendOnlyPages<S> {
     /// Create a new empty page 0 in the given directory, truncating it if it already exists.
     ///
     /// The directory must exist already.
-    pub(super) fn new(fs: &S::Fs, dir: &Path) -> Result<Self> {
+    pub(super) fn new<Fs>(fs: &Fs, dir: &Path) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         let page = AppendOnlyPage::new(fs, page_file_name(dir, 0))?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -285,12 +324,15 @@ impl<S: UniversalAppend> AppendOnlyPages<S> {
     ///
     /// The value is buffered in memory until the next flush; only a page rollover touches disk
     /// by creating the new, empty page file.
-    pub(super) fn append_value(
+    pub(super) fn append_value<Fs>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         value: &[u8],
         page_capacity_bytes: u64,
-    ) -> Result<(PageId, BlockOffset)> {
+    ) -> Result<(PageId, BlockOffset)>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         let last = self
             .pages
             .last()
@@ -460,17 +502,23 @@ impl<S: UniversalRead> AppendOnlyPage<S> {
             })
     }
 
-    /// Reopen the page file handle and reload its length, making newly appended value data
+    fn live_preload<Fs: CachedReadFs<File = S>>(&self, fs: &Fs) -> Result<PreloadFuture> {
+        Ok(Box::pin(
+            self.file.live_preload(|path| fs.cached_file_info(path))?,
+        ))
+    }
+
+    /// Reload the page file handle and reload its length, making newly appended value data
     /// visible to reads and the reported storage size.
     ///
-    /// The reopen is a no-op for backends that read the file directly, those see newly appended
+    /// The reload is a no-op for backends that read the file directly, those see newly appended
     /// data without it.
     fn live_reload(&mut self) -> Result<()> {
         debug_assert!(
             self.pending.is_empty(),
             "live reload must only be used on read-only instances",
         );
-        self.file.reopen()?;
+        self.file.live_reload()?;
         self.persisted_len = self.file.len::<u8>()?;
         Ok(())
     }
@@ -480,7 +528,10 @@ impl<S: UniversalAppend> AppendOnlyPage<S> {
     /// Create a new empty page file at the given path, truncating it if it already exists.
     ///
     /// The directory must exist already.
-    fn new(fs: &S::Fs, path: PathBuf) -> Result<Self> {
+    fn new<Fs>(fs: &Fs, path: PathBuf) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         fs.create(&path, 0)?;
         let file = fs.open(
             &path,
@@ -550,7 +601,7 @@ impl<S: UniversalAppend> AppendOnlyPage<S> {
             // landed before; adopt them as persisted. Any other length means the file was
             // modified outside this writer.
             Err(UniversalIoError::AppendOffsetConflict { .. }) => {
-                self.file.reopen()?;
+                self.file.live_reload()?;
                 let len = self.file.len::<u8>()?;
                 if len != end {
                     return Err(BlobstoreError::service_error(format!(

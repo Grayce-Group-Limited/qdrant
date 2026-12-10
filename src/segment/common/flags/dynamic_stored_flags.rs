@@ -7,9 +7,7 @@ use crate::common::bitvec::BitSlice;
 use crate::common::mmap::{AdviceSetting, create_and_ensure_length};
 use crate::common::stored_bitslice::StoredBitSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{
-    OpenOptions, Populate, StoredStruct, UniversalReadFileOps, UniversalWrite,
-};
+use crate::common::universal_io::{OpenOptions, Populate, StoredStruct, UniversalReadFs, UniversalWrite};
 use fs_err as fs;
 
 use crate::segment::common::Flusher;
@@ -21,7 +19,7 @@ const MINIMAL_MMAP_SIZE: usize = 128; // 128 bytes -> 1024 flags
 const MINIMAL_MMAP_SIZE: usize = 1024 * 1024; // 1Mb
 
 pub(super) const FLAGS_FILE: &str = "flags_a.dat";
-const FLAGS_FILE_LEGACY: &str = "flags_b.dat";
+pub(super) const FLAGS_FILE_LEGACY: &str = "flags_b.dat";
 
 pub(super) const STATUS_FILE_NAME: &str = "status.dat";
 
@@ -106,7 +104,7 @@ where
         let status_file = status_file(directory);
         if !fs.exists(&status_file)? {
             let length = std::mem::size_of::<DynamicFlagsStatus>();
-            //TODO(uio): migrate when UniversalWriteFileOps is available
+            //TODO(uio): migrate when UniversalWriteFs is available
             create_and_ensure_length(&status_file, length)?;
         }
         Ok(status_file)
@@ -203,7 +201,7 @@ where
 
             // Don't read the whole file on resize
             let populate = Populate::No;
-            // TODO(uio): consider using UniversalRead::reopen
+            // TODO(uio): consider using UniversalRead::live_reload
             let flags = Self::open_storage(fs, new_len, &self.directory, populate)?;
 
             // Swap operation. It is important this section is not interrupted by errors.

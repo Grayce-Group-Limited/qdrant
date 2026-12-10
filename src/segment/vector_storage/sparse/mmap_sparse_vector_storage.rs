@@ -4,24 +4,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::blobstore::config::{
-    Compression, DEFAULT_BLOCK_SIZE_BYTES, DEFAULT_PAGE_SIZE_BYTES, DEFAULT_REGION_SIZE_BLOCKS,
-    GridstoreConfig, StorageConfig,
+    Compression, CreateOptions, DEFAULT_BLOCK_SIZE_BYTES, DEFAULT_PAGE_SIZE_BYTES,
 };
 use crate::blobstore::{Blob, Blobstore};
+use crate::common::ambient;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::bitvec::BitSlice;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::iterator_ext::IteratorExt;
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFile, MmapFs, Populate, UserData};
-use crate::sparse::common::sparse_vector::SparseVector;
 use fs_err as fs;
+use crate::sparse::common::sparse_vector::SparseVector;
 
+use crate::segment::common::flags::FlagsMode;
 use crate::segment::common::flags::bitvec_flags::BitvecFlags;
-use crate::segment::common::flags::dynamic_stored_flags::DynamicStoredFlags;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::VectorRef;
 use crate::segment::types::VectorStorageDatatype;
@@ -74,9 +73,11 @@ impl MmapSparseVectorStorage {
 
         // Deleted flags
         let deleted_path = path.join(DELETED_DIRNAME);
-        let deleted = BitvecFlags::new(
+        let deleted = BitvecFlags::open_or_create(
             MmapFs,
-            DynamicStoredFlags::open(&MmapFs, &deleted_path, populate)?,
+            &deleted_path,
+            FlagsMode::from_feature_flags(),
+            populate,
         )?;
 
         let deleted_count = deleted.count_trues();
@@ -101,10 +102,9 @@ impl MmapSparseVectorStorage {
         // Storage
         let storage_dir = path.join(STORAGE_DIRNAME);
         fs::create_dir_all(&storage_dir)?;
-        let storage_options = StorageConfig::Mutable(GridstoreConfig {
+        let storage_options = crate::segment::common::blobstore_config::storage_config(CreateOptions {
             page_size_bytes: DEFAULT_PAGE_SIZE_BYTES,
             block_size_bytes: DEFAULT_BLOCK_SIZE_BYTES,
-            region_size_blocks: DEFAULT_REGION_SIZE_BLOCKS,
             // Don't use built-in compression, as we will use bitpacking instead
             compression: Compression::None,
         });
@@ -121,9 +121,11 @@ impl MmapSparseVectorStorage {
 
         // Deleted flags
         let deleted_path = path.join(DELETED_DIRNAME);
-        let deleted = BitvecFlags::new(
+        let deleted = BitvecFlags::open_or_create(
             MmapFs,
-            DynamicStoredFlags::open(&MmapFs, &deleted_path, Populate::from(populate))?,
+            &deleted_path,
+            FlagsMode::from_feature_flags(),
+            Populate::from(populate),
         )?;
 
         Ok(Self {
@@ -132,6 +134,11 @@ impl MmapSparseVectorStorage {
             deleted_count: 0,
             next_point_offset: 0,
         })
+    }
+
+    /// Don't journal value mappings on flush, see [`Blobstore::disable_journal`].
+    pub fn disable_journal(&mut self) {
+        self.storage.disable_journal();
     }
 
     #[inline]
@@ -156,19 +163,19 @@ impl MmapSparseVectorStorage {
         &mut self,
         key: PointOffsetType,
         vector: Option<&SparseVector>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         if let Some(vector) = vector {
             // upsert vector
             self.storage.put_value(
                 key,
                 &StoredSparseVector::from(vector),
-                hw_counter.ref_vector_io_write_counter(),
+                HwMetric::VectorIoWrite,
             )?;
-        } else {
+        } else if (key as usize) < self.next_point_offset {
             // delete vector
             self.storage.delete_value(key)?;
         }
+        // else: nothing was ever stored at this key, nothing to delete
 
         self.next_point_offset = std::cmp::max(self.next_point_offset, key as usize + 1);
 
@@ -207,10 +214,11 @@ impl SparseVectorStorageRead for MmapSparseVectorStorage {
         &self,
         key: PointOffsetType,
     ) -> OperationResult<Option<SparseVector>> {
-        self.storage
-            .get_value::<P>(key, &HardwareCounterCell::disposable())? // Vector storage read IO not measured
-            .map(SparseVector::try_from)
-            .transpose()
+        ambient::unmeasured(reason("Vector storage read IO not measured"), || {
+            self.storage.get_value::<P>(key)
+        })?
+        .map(SparseVector::try_from)
+        .transpose()
     }
 
     fn for_each_in_sparse_batch<F>(
@@ -231,11 +239,8 @@ impl SparseVectorStorageRead for MmapSparseVectorStorage {
             Ok(())
         };
 
-        self.storage.read_values::<Random, _, _>(
-            point_offsets,
-            callback,
-            HardwareCounterCell::disposable().vector_io_read(),
-        )
+        self.storage
+            .read_values::<Random, _, _>(point_offsets, callback, None)
     }
 }
 
@@ -245,7 +250,9 @@ impl SparseVectorStorage for MmapSparseVectorStorage {
         other_vectors: &mut impl Iterator<Item = (Cow<'a, SparseVector>, bool)>,
         stopped: &AtomicBool,
     ) -> OperationResult<Range<PointOffsetType>> {
-        let hw_counter = HardwareCounterCell::disposable(); // This function is only used for internal operations. No need to measure.
+        let _scope = ambient::unmeasured_guard(reason(
+            "This function is only used for internal operations. No need to measure.",
+        ));
         let start_index = self.next_point_offset as PointOffsetType;
         for (other_vector, other_deleted) in other_vectors.stop_if(stopped) {
             // Do not perform preprocessing - vectors should be already processed
@@ -255,7 +262,7 @@ impl SparseVectorStorage for MmapSparseVectorStorage {
             self.set_deleted(new_id, other_deleted);
 
             let vector = (!other_deleted).then_some(other_vector);
-            self.update_stored(new_id, vector, &hw_counter)?;
+            self.update_stored(new_id, vector)?;
         }
 
         // return cancelled error if stopped
@@ -278,7 +285,7 @@ impl VectorStorageRead for MmapSparseVectorStorage {
         VectorStorageDatatype::Float32
     }
 
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         true
     }
 
@@ -295,7 +302,7 @@ impl VectorStorageRead for MmapSparseVectorStorage {
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         let callback = |user_data, point_offset, sparse_vector| -> OperationResult<()> {
             let Some(sparse_vector) = sparse_vector else {
                 return Ok(());
@@ -307,12 +314,7 @@ impl VectorStorageRead for MmapSparseVectorStorage {
         };
 
         self.storage
-            .read_values::<P, _, _>(
-                keys.into_iter(),
-                callback,
-                HardwareCounterCell::disposable().vector_io_read(),
-            )
-            .expect("sparse vectors read")
+            .read_values::<P, _, _>(keys.into_iter(), callback, None)
     }
 
     /// Get vector by key, if it exists.
@@ -355,22 +357,17 @@ impl VectorStorageRead for MmapSparseVectorStorage {
                 callback(user_data, point_offset, Blob::to_bytes(&stored));
                 Ok(())
             },
-            HardwareCounterCell::disposable().vector_io_read(),
+            None,
         )
     }
 }
 
 impl VectorStorage for MmapSparseVectorStorage {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()> {
         let vector = <&SparseVector>::try_from(vector)?;
         debug_assert!(vector.is_sorted(), "Vector is not sorted {vector:?}");
         self.set_deleted(key, false);
-        self.update_stored(key, Some(vector), hw_counter)?;
+        self.update_stored(key, Some(vector))?;
         Ok(())
     }
 
@@ -405,8 +402,8 @@ impl VectorStorage for MmapSparseVectorStorage {
     ) -> crate::segment::common::operation_error::OperationResult<bool> {
         let was_deleted = !self.set_deleted(key, true);
 
-        let hw_counter = HardwareCounterCell::disposable(); // Deletions not measured
-        self.update_stored(key, None, &hw_counter)?;
+        let _scope = ambient::unmeasured_guard(reason("Deletions not measured"));
+        self.update_stored(key, None)?;
 
         Ok(was_deleted)
     }
@@ -431,12 +428,11 @@ mod test {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use crate::common::counter::hardware_counter::HardwareCounterCell;
     use crate::common::generic_consts::Random;
-    use crate::sparse::common::sparse_vector;
-    use crate::sparse::common::sparse_vector_fixture::random_sparse_vector;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+    use crate::sparse::common::sparse_vector;
+    use crate::sparse::common::sparse_vector_fixture::random_sparse_vector;
     use tempfile::Builder;
 
     use super::*;
@@ -529,20 +525,14 @@ mod test {
             values: vec![0.1, 0.2, 0.3],
         };
 
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
 
         {
             let mut storage = MmapSparseVectorStorage::open_or_create(tmp_dir.path()).unwrap();
 
-            storage
-                .insert_vector(0, VectorRef::from(&vector), &hw_counter)
-                .unwrap();
-            storage
-                .insert_vector(2, VectorRef::from(&vector), &hw_counter)
-                .unwrap();
-            storage
-                .insert_vector(4, VectorRef::from(&vector), &hw_counter)
-                .unwrap();
+            storage.insert_vector(0, VectorRef::from(&vector)).unwrap();
+            storage.insert_vector(2, VectorRef::from(&vector)).unwrap();
+            storage.insert_vector(4, VectorRef::from(&vector)).unwrap();
             storage.flusher()().unwrap();
         }
 
@@ -567,13 +557,13 @@ mod test {
         let mut storage = MmapSparseVectorStorage::open_or_create(dir.path()).unwrap();
 
         let mut rng = StdRng::seed_from_u64(RAND_SEED);
-        let hw_counter = HardwareCounterCell::disposable();
+        let _scope = ambient::test_guard();
 
         // Insert points, delete 10% of it, and flush
         for internal_id in 0..POINT_COUNT {
             let vector = random_sparse_vector(&mut rng, DIM);
             storage
-                .insert_vector(internal_id, VectorRef::from(&vector), &hw_counter)
+                .insert_vector(internal_id, VectorRef::from(&vector))
                 .unwrap();
         }
         for internal_id in 0..POINT_COUNT {
@@ -585,9 +575,16 @@ mod test {
         storage.flusher()().unwrap();
 
         let storage_files = storage.files().into_iter().collect::<HashSet<_>>();
+
+        // The tracker journal is no storage file, the storage doesn't report it
+        let journals = storage_files
+            .iter()
+            .filter_map(|file| crate::blobstore::tracker_journal_path(file))
+            .collect::<HashSet<_>>();
         let found_files = find_storage_files(dir.path())
             .unwrap()
             .into_iter()
+            .filter(|file| !journals.contains(file))
             .collect::<HashSet<_>>();
 
         assert_eq!(

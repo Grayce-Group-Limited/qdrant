@@ -10,9 +10,7 @@ use crate::segment::payload_storage::PayloadStorageRead;
 use crate::segment::segment::read_view::SegmentReadView;
 use crate::segment::segment::vector_data_read::VectorDataRead;
 use crate::segment::telemetry::SegmentTelemetry;
-use crate::segment::types::{
-    PayloadIndexInfo, SegmentConfig, SegmentInfo, SegmentType, VectorDataInfo,
-};
+use crate::segment::types::{PayloadIndexInfo, SegmentConfig, SegmentInfo, SegmentType, VectorDataInfo};
 use crate::segment::vector_storage::VectorStorageRead;
 
 impl<'s, TIdT, TPI, TPS, TVD> SegmentReadView<'s, TIdT, TPI, TPS, TVD>
@@ -73,11 +71,8 @@ where
             })
             .collect();
 
-        let vectors_size_bytes =
-            total_average_vectors_size_bytes * self.id_tracker.available_point_count();
-
-        // Unwrap and default to 0 here because the RocksDB storage is the only fallible one,
-        // and we will remove it eventually.
+        let num_points = self.id_tracker.available_point_count();
+        let vectors_size_bytes = total_average_vectors_size_bytes * num_points;
         let payloads_size_bytes = self.payload_storage.get_storage_size_bytes().unwrap_or(0);
 
         SegmentInfo {
@@ -85,7 +80,7 @@ where
             segment_type,
             num_vectors: num_vectors_total,
             num_indexed_vectors: num_indexed_vectors_total,
-            num_points: self.id_tracker.available_point_count(),
+            num_points,
             num_deferred_points: Some(self.deferred_point_count()),
             num_deleted_deferred_points: Some(self.deferred_deleted_count()),
             num_deleted_vectors: self.id_tracker.deleted_point_count(),

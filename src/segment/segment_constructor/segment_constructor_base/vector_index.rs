@@ -2,10 +2,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use atomic_refcell::AtomicRefCell;
 use crate::common::budget::ResourcePermit;
 use crate::common::flags::FeatureFlags;
 use crate::common::progress_tracker::ProgressTracker;
-use atomic_refcell::AtomicRefCell;
 use rand::Rng;
 
 use crate::segment::common::operation_error::OperationResult;
@@ -37,6 +37,10 @@ pub struct VectorIndexBuildArgs<'a, R: Rng + ?Sized> {
     pub stopped: &'a AtomicBool,
     pub hnsw_global_config: &'a HnswGlobalConfig,
     pub feature_flags: FeatureFlags,
+    /// Write in graph-with-vectors format.
+    /// If set, but not supported, the build will fail.
+    /// See: [`VectorDataConfig::inline_vectors_in_graph`]
+    pub inline_vectors: bool,
     pub progress: ProgressTracker,
 }
 

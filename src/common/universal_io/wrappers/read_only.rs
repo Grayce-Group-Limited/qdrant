@@ -9,15 +9,16 @@ use super::WrappedReadPipeline;
 use crate::common::ext::aligned_vec::ACow;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::universal_io::cached_fs::FileInfo;
-use crate::common::universal_io::traits::UniversalReadFileOps;
 use crate::common::universal_io::{
     Item, ListedFile, OpenOptions, ReadBytesItem, ReadRange, UioResult, UniversalIoError,
     UniversalKind, UniversalRead, UniversalReadFs, UserData,
 };
+// Async impls (`UniversalReadAsync` / `UniversalReadFsAsync`) live in
+// `super::async_io`, gated on the wrapped backend being async-capable.
 
 #[derive(Debug, TransparentWrapper)]
 #[repr(transparent)]
-pub struct ReadOnly<S>(S);
+pub struct ReadOnly<S>(pub(super) S);
 
 /// Phantom filesystem handle whose `File` type is `ReadOnly<F::File>`.
 ///
@@ -27,7 +28,7 @@ pub struct ReadOnly<S>(S);
 /// rarely instantiated; callers use [`ReadOnly::open`] with the
 /// underlying `&S::Fs` directly.
 #[derive(Clone)]
-pub struct ReadOnlyFs<F>(F);
+pub struct ReadOnlyFs<F>(pub(super) F);
 
 impl<F: fmt::Debug> fmt::Debug for ReadOnlyFs<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,7 +37,9 @@ impl<F: fmt::Debug> fmt::Debug for ReadOnlyFs<F> {
     }
 }
 
-impl<F: UniversalReadFileOps> UniversalReadFileOps for ReadOnlyFs<F> {
+impl<F: UniversalReadFs> UniversalReadFs for ReadOnlyFs<F> {
+    type File = ReadOnly<F::File>;
+    type OpenExtra = F::OpenExtra;
     type ContextConfig = ReadOnlyConfigContext<F::ContextConfig>;
 
     fn from_context(ctx: Self::ContextConfig) -> UioResult<Self> {
@@ -51,14 +54,6 @@ impl<F: UniversalReadFileOps> UniversalReadFileOps for ReadOnlyFs<F> {
         self.0.exists(path)
     }
 
-    // Deliberately no `UniversalWriteFileOps` impl: read-only is a
-    // compile-time property of this wrapper.
-}
-
-impl<F: UniversalReadFs> UniversalReadFs for ReadOnlyFs<F> {
-    type File = ReadOnly<F::File>;
-    type OpenExtra = F::OpenExtra;
-
     fn open(
         &self,
         path: impl AsRef<Path>,
@@ -69,6 +64,9 @@ impl<F: UniversalReadFs> UniversalReadFs for ReadOnlyFs<F> {
         Ok(ReadOnly(self.0.open(path, options, extra)?))
     }
 }
+
+// Deliberately no `UniversalWriteFs` impl: read-only is a compile-time
+// property of this wrapper.
 
 /// Construction context for [`ReadOnlyFs`], forwarding to the inner Fs's
 /// context.
@@ -112,16 +110,16 @@ where
         U: UserData;
 
     #[inline]
-    fn reopen(&mut self) -> UioResult<()> {
-        self.0.reopen()
+    fn live_reload(&mut self) -> UioResult<()> {
+        self.0.live_reload()
     }
 
     #[inline]
-    fn schedule_reopen<F: FnOnce(&Path) -> Option<FileInfo>>(
-        &mut self,
+    fn live_preload<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
         get_file_info: F,
-    ) -> UioResult<()> {
-        self.0.schedule_reopen(get_file_info)
+    ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
+        self.0.live_preload(get_file_info)
     }
 
     #[inline]
@@ -195,6 +193,11 @@ where
     #[inline]
     fn populate_auto() -> bool {
         S::populate_auto()
+    }
+
+    #[inline]
+    fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
+        self.0.will_need(byte_ranges);
     }
 
     #[inline]

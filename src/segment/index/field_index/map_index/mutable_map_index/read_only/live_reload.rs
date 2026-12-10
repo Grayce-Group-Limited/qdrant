@@ -1,10 +1,10 @@
 use crate::blobstore::Blob;
 use crate::blobstore::error::BlobstoreError;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::Sequential;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::field_index::LiveReload;
@@ -15,14 +15,20 @@ impl<N: MapIndexKey + ?Sized, S: UniversalRead> LiveReload for ReadOnlyAppendabl
 where
     Vec<<N as MapIndexKey>::Owned>: Blob + Send + Sync,
 {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        Ok(self.storage.live_preload(fs)?)
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         self.storage.live_reload(fs)?;
 
@@ -38,10 +44,16 @@ where
                 new_points.iter().map(|&id| ((), id)),
                 |_, point_offset, maybe_values: Option<Vec<_>>| {
                     let values = maybe_values.unwrap_or_default();
+                    // A retried reload replays offsets an earlier, failed attempt
+                    // already indexed. Re-adding them in place would keep the
+                    // inverted postings but leave `point_to_values` empty (the
+                    // postings report every value as a duplicate), so drop the
+                    // point first to make the replay idempotent.
+                    in_memory_index.remove_point(point_offset);
                     in_memory_index.add_many_to_map(point_offset, values);
                     Ok(true)
                 },
-                hw_counter.payload_index_io_read_counter(),
+                Some(HwMetric::PayloadIndexIoRead),
             )?;
 
         Ok(())

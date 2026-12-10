@@ -1,8 +1,9 @@
 use crate::blobstore::Blob;
+use crate::blobstore::error::BlobstoreError;
 use crate::common::delta_pack::{delta_pack, delta_unpack};
+use serde::{Deserialize, Serialize};
 use crate::sparse::common::sparse_vector::{SparseVector, double_sort};
 use crate::sparse::common::types::{DimId, DimId64, DimWeight};
-use serde::{Deserialize, Serialize};
 
 use crate::segment::common::operation_error::OperationError;
 
@@ -87,7 +88,9 @@ impl Blob for StoredSparseVector {
         bincode::serialize(&self).expect("Sparse vector serialization should not fail")
     }
 
-    fn from_bytes(data: &[u8]) -> Self {
-        bincode::deserialize(data).expect("Sparse vector deserialization should not fail")
+    fn from_bytes(data: &[u8]) -> Result<Self, BlobstoreError> {
+        bincode::deserialize(data).map_err(|err| {
+            BlobstoreError::decode_error(format!("Failed to deserialize sparse vector: {err}"))
+        })
     }
 }

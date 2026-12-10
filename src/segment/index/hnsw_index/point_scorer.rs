@@ -1,25 +1,21 @@
 use std::sync::atomic::AtomicBool;
 
+use crate::common::bitmap_scan::BatchedBitmapScan;
 use crate::common::bitvec::BitSlice;
 use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select};
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 use crate::common::generic_consts::Random;
+use crate::common::top_k::TopK;
 use crate::common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 use smallvec::SmallVec;
 
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::vectors::QueryVector;
 use crate::segment::index::query_optimization::optimized_filter::OptimizedFilter;
 use crate::segment::vector_storage::common::VECTOR_READ_BATCH_SIZE;
 use crate::segment::vector_storage::quantized::quantized_query_scorer::InternalScorerUnsupported;
 use crate::segment::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::segment::vector_storage::query_scorer::QueryScorerBytes;
-use crate::segment::vector_storage::{
-    NotDeletedChecker, RawScorer, RawScorerBuilder, VectorStorageRead,
-};
+use crate::segment::vector_storage::{NotDeletedChecker, RawScorer, RawScorerBuilder, VectorStorageRead};
 #[cfg(feature = "testing")]
 use crate::segment::vector_storage::{VectorStorageEnum, new_raw_scorer};
 
@@ -64,6 +60,45 @@ pub struct FilteredScorer<'a> {
 pub struct ScorerFilters<'a> {
     filter_context: Option<OptimizedFilter<'a>>,
     deleted: NotDeletedChecker<'a>,
+}
+
+/// Scores points given by their position in `to_global` with a scorer over segment ids.
+struct RemappedRawScorer<'a> {
+    inner: Box<dyn RawScorer + 'a>,
+    to_global: &'a [PointOffsetType],
+}
+
+impl RawScorer for RemappedRawScorer<'_> {
+    fn score_points(
+        &self,
+        points: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        let mut global = [0; VECTOR_READ_BATCH_SIZE];
+        for (points, scores) in points
+            .chunks(VECTOR_READ_BATCH_SIZE)
+            .zip(scores.chunks_mut(VECTOR_READ_BATCH_SIZE))
+        {
+            let global = &mut global[..points.len()];
+            for (global, &local) in global.iter_mut().zip(points) {
+                *global = self.to_global[local as usize];
+            }
+            self.inner.score_points(global, scores)?;
+        }
+        Ok(())
+    }
+
+    fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType {
+        self.inner.score_internal(
+            self.to_global[point_a as usize],
+            self.to_global[point_b as usize],
+        )
+    }
+
+    fn scorer_bytes(&self) -> Option<&dyn QueryScorerBytes> {
+        // Graph building scores by id only.
+        None
+    }
 }
 
 impl<'a> ScorerFilters<'a> {
@@ -135,8 +170,8 @@ impl ConditionChecker for ScorerFilters<'_> {
 }
 
 pub struct FilteredBytesScorer<'a> {
-    scorer_bytes: &'a dyn QueryScorerBytes,
-    filters: &'a ScorerFilters<'a>,
+    pub(super) scorer_bytes: &'a dyn QueryScorerBytes,
+    pub(super) filters: &'a ScorerFilters<'a>,
 }
 
 impl<'a> FilteredBytesScorer<'a> {
@@ -167,15 +202,14 @@ impl<'a> FilteredScorer<'a> {
         quantized_vectors: Option<&'a Q>,
         filter_context: Option<OptimizedFilter<'a>>,
         point_deleted: &'a BitSlice,
-        hardware_counter: HardwareCounterCell,
     ) -> OperationResult<Self>
     where
         V: VectorStorageRead + RawScorerBuilder,
         Q: QuantizedVectorsRead,
     {
         let raw_scorer = match quantized_vectors {
-            Some(quantized_vectors) => quantized_vectors.raw_scorer(query, hardware_counter)?,
-            None => vectors.build_raw_scorer(query, hardware_counter)?,
+            Some(quantized_vectors) => quantized_vectors.raw_scorer(query)?,
+            None => vectors.build_raw_scorer(query)?,
         };
         Ok(FilteredScorer {
             raw_scorer,
@@ -190,7 +224,6 @@ impl<'a> FilteredScorer<'a> {
         quantized_vectors: Option<&'a Q>,
         filter_context: Option<OptimizedFilter<'a>>,
         point_deleted: &'a BitSlice,
-        hardware_counter: HardwareCounterCell,
     ) -> OperationResult<Self>
     where
         V: VectorStorageRead + RawScorerBuilder,
@@ -204,19 +237,48 @@ impl<'a> FilteredScorer<'a> {
             query
         };
         let raw_scorer = match quantized_vectors {
-            Some(quantized_vectors) => quantized_vectors
-                .raw_internal_scorer(point_id, hardware_counter)
-                .or_else(|InternalScorerUnsupported(hardware_counter)| {
-                    quantized_vectors.raw_scorer(original_query_fn(), hardware_counter)
-                })?,
+            Some(quantized_vectors) => quantized_vectors.raw_internal_scorer(point_id).or_else(
+                |InternalScorerUnsupported| quantized_vectors.raw_scorer(original_query_fn()),
+            )?,
             None => {
                 let query = original_query_fn();
-                vectors.build_raw_scorer(query, hardware_counter)?
+                vectors.build_raw_scorer(query)?
             }
         };
         Ok(FilteredScorer {
             raw_scorer,
             filters: ScorerFilters::new(filter_context, vectors.not_deleted_checker(point_deleted)),
+            scores_buffer: Vec::new(),
+        })
+    }
+
+    /// Scorer for a payload block built in its own id space: point ids are positions in
+    /// `to_global`, which maps them to segment ids, and `block_deleted` holds one flag per block
+    /// point. Scores are those of [`Self::new_internal`] for the same segment points.
+    pub fn new_block_scorer<V, Q>(
+        point_id: PointOffsetType,
+        to_global: &'a [PointOffsetType],
+        vectors: &'a V,
+        quantized_vectors: Option<&'a Q>,
+        block_deleted: &'a BitSlice,
+    ) -> OperationResult<Self>
+    where
+        V: VectorStorageRead + RawScorerBuilder,
+        Q: QuantizedVectorsRead,
+    {
+        let scorer = Self::new_internal(point_id, vectors, quantized_vectors, None, block_deleted)?;
+        Ok(FilteredScorer {
+            raw_scorer: Box::new(RemappedRawScorer {
+                inner: scorer.raw_scorer,
+                to_global,
+            }),
+            filters: ScorerFilters::new(
+                None,
+                NotDeletedChecker {
+                    point_deleted: block_deleted,
+                    vec_deleted: block_deleted,
+                },
+            ),
             scores_buffer: Vec::new(),
         })
     }
@@ -233,7 +295,7 @@ impl<'a> FilteredScorer<'a> {
         point_deleted: &'a BitSlice,
     ) -> Self {
         FilteredScorer {
-            raw_scorer: new_raw_scorer(vector, vector_storage, HardwareCounterCell::new()).unwrap(),
+            raw_scorer: new_raw_scorer(vector, vector_storage).unwrap(),
             filters: ScorerFilters::new(None, vector_storage.not_deleted_checker(point_deleted)),
             scores_buffer: Vec::new(),
         }
@@ -270,7 +332,7 @@ impl<'a> FilteredScorer<'a> {
         &mut self,
         point_ids: &mut Vec<PointOffsetType>,
         limit: usize,
-    ) -> impl Iterator<Item = ScoredPointOffset> {
+    ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
         let mut n = self
             .filters
             .check_batched(point_ids, Select::Matches, Rest::Discard)
@@ -286,19 +348,19 @@ impl<'a> FilteredScorer<'a> {
     pub fn score_points_unfiltered(
         &mut self,
         point_ids: &[PointOffsetType],
-    ) -> impl Iterator<Item = ScoredPointOffset> {
+    ) -> OperationResult<impl Iterator<Item = ScoredPointOffset>> {
         if self.scores_buffer.len() < point_ids.len() {
             self.scores_buffer.resize(point_ids.len(), 0.0);
         }
 
         self.raw_scorer
-            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()]);
+            .score_points(point_ids, &mut self.scores_buffer[..point_ids.len()])?;
 
-        std::iter::zip(point_ids, &self.scores_buffer)
-            .map(|(&idx, &score)| ScoredPointOffset { idx, score })
+        Ok(std::iter::zip(point_ids, &self.scores_buffer)
+            .map(|(&idx, &score)| ScoredPointOffset { idx, score }))
     }
 
-    pub fn score_point(&self, point_id: PointOffsetType) -> ScoreType {
+    pub fn score_point(&self, point_id: PointOffsetType) -> OperationResult<ScoreType> {
         self.raw_scorer.score_point(point_id)
     }
 
@@ -310,7 +372,7 @@ impl<'a> FilteredScorer<'a> {
 // We keep each scorer with its queue to reduce allocations and improve data locality.
 struct BatchSearch<'a> {
     raw_scorer: Box<dyn RawScorer + 'a>,
-    pq: FixedLengthPriorityQueue<ScoredPointOffset>,
+    top_k: TopK,
 }
 
 pub struct BatchFilteredSearcher<'a> {
@@ -329,7 +391,6 @@ impl<'a> BatchFilteredSearcher<'a> {
         filter_context: Option<OptimizedFilter<'a>>,
         top: usize,
         point_deleted: &'a BitSlice,
-        hardware_counter: HardwareCounterCell,
     ) -> OperationResult<Self>
     where
         V: VectorStorageRead + RawScorerBuilder,
@@ -339,15 +400,12 @@ impl<'a> BatchFilteredSearcher<'a> {
             .iter()
             .map(|&query| {
                 let query = query.to_owned();
-                let hardware_counter = hardware_counter.fork();
                 let raw_scorer = match quantized_vectors {
-                    Some(quantized_vectors) => {
-                        quantized_vectors.raw_scorer(query, hardware_counter)
-                    }
-                    None => vectors.build_raw_scorer(query, hardware_counter),
+                    Some(quantized_vectors) => quantized_vectors.raw_scorer(query),
+                    None => vectors.build_raw_scorer(query),
                 };
-                let pq = FixedLengthPriorityQueue::new(top);
-                raw_scorer.map(|raw_scorer| BatchSearch { raw_scorer, pq })
+                let top_k = TopK::new(top);
+                raw_scorer.map(|raw_scorer| BatchSearch { raw_scorer, top_k })
             })
             .collect::<Result<_, _>>()?;
         let filters =
@@ -373,15 +431,10 @@ impl<'a> BatchFilteredSearcher<'a> {
         let scorer_batch = vectors
             .iter()
             .map(|vector| {
-                let raw_scorer = new_raw_scorer(
-                    vector.to_owned(),
-                    vector_storage,
-                    HardwareCounterCell::new(),
-                )
-                .unwrap();
+                let raw_scorer = new_raw_scorer(vector.to_owned(), vector_storage).unwrap();
                 BatchSearch {
                     raw_scorer,
-                    pq: FixedLengthPriorityQueue::new(top),
+                    top_k: TopK::new(top),
                 }
             })
             .collect();
@@ -423,6 +476,67 @@ impl<'a> BatchFilteredSearcher<'a> {
         self.peek_top_iter(iter, is_stopped)
     }
 
+    /// Full-scan counterpart of [`Self::peek_top_iter`]: scores every point that
+    /// is unflagged in the deletion bitmaps and in `mapping_deleted` / `shadowed`,
+    /// and below `cutoff` (when `Some`). Callers obtain those three arguments from
+    /// `PointMappingsRefEnum::visible_scan_masks`; the word-wise harvest via
+    /// [`BatchedBitmapScan`] is what makes this beat the per-id iterator path on
+    /// full scans over mostly-live segments.
+    pub fn peek_top_visible(
+        self,
+        cutoff: Option<PointOffsetType>,
+        mapping_deleted: &BitSlice,
+        shadowed: &BitSlice,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<Vec<Vec<ScoredPointOffset>>> {
+        // A whole harvested 64-point block must fit into one scoring chunk.
+        const { assert!(VECTOR_READ_BATCH_SIZE >= 64) };
+
+        let Self {
+            mut scorer_batch,
+            filters,
+        } = self;
+
+        // Ignore points without an entry in `point_deleted` (absent entries count as
+        // deleted, see `NotDeletedChecker`) and points at or above the deferred cutoff.
+        let mut point_count = filters.deleted.point_deleted.len();
+        if let Some(cutoff) = cutoff {
+            point_count = point_count.min(cutoff as usize);
+        }
+
+        let mut scan = BatchedBitmapScan::new(
+            point_count,
+            [
+                filters.deleted.point_deleted,
+                filters.deleted.vec_deleted,
+                mapping_deleted,
+                shadowed,
+            ],
+        );
+
+        let mut chunk = [0; VECTOR_READ_BATCH_SIZE];
+        let mut scores_buffer = [0.0; VECTOR_READ_BATCH_SIZE];
+        loop {
+            let n = scan.next_chunk(&mut chunk);
+            if n == 0 {
+                break;
+            }
+            check_process_stopped(is_stopped)?;
+            score_chunk(
+                &filters,
+                &mut scorer_batch,
+                &mut chunk[..n],
+                &mut scores_buffer,
+            )?;
+        }
+
+        let results = scorer_batch
+            .into_iter()
+            .map(|BatchSearch { top_k, .. }| top_k.into_vec())
+            .collect();
+        Ok(results)
+    }
+
     /// This function expects deferred points to be already filtered from the iterator.
     pub fn peek_top_iter(
         mut self,
@@ -455,11 +569,11 @@ impl<'a> BatchFilteredSearcher<'a> {
             }
 
             // Switching the loops improves batching performance, but slightly degrades single-query performance.
-            for BatchSearch { raw_scorer, pq } in &mut self.scorer_batch {
-                raw_scorer.score_points(&chunk[..chunk_size], &mut scores_buffer[..chunk_size]);
+            for BatchSearch { raw_scorer, top_k } in &mut self.scorer_batch {
+                raw_scorer.score_points(&chunk[..chunk_size], &mut scores_buffer[..chunk_size])?;
 
                 for i in 0..chunk_size {
-                    pq.push(ScoredPointOffset {
+                    top_k.push(ScoredPointOffset {
                         idx: chunk[i],
                         score: scores_buffer[i],
                     });
@@ -470,8 +584,167 @@ impl<'a> BatchFilteredSearcher<'a> {
         let results = self
             .scorer_batch
             .into_iter()
-            .map(|BatchSearch { pq, .. }| pq.into_sorted_vec())
+            .map(|BatchSearch { top_k, .. }| top_k.into_vec())
             .collect();
         Ok(results)
+    }
+}
+
+/// Score one harvested chunk against every scorer and push into its queue.
+/// Applies `filter_context` if present; the deletion bitmaps were already folded into the harvest masks by the caller.
+fn score_chunk(
+    filters: &ScorerFilters<'_>,
+    scorer_batch: &mut [BatchSearch<'_>],
+    chunk: &mut [PointOffsetType],
+    scores_buffer: &mut [ScoreType; VECTOR_READ_BATCH_SIZE],
+) -> OperationResult<()> {
+    let n = match &filters.filter_context {
+        Some(f) => f.check_batched(chunk, Select::Matches, Rest::Discard)?,
+        None => chunk.len(),
+    };
+    let chunk = &chunk[..n];
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    for BatchSearch { raw_scorer, top_k } in scorer_batch {
+        raw_scorer.score_points(chunk, &mut scores_buffer[..chunk.len()])?;
+        for i in 0..chunk.len() {
+            top_k.push(ScoredPointOffset {
+                idx: chunk[i],
+                score: scores_buffer[i],
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::common::ambient;
+    use crate::common::bitvec::{BitSliceExt as _, BitVec};
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+    use crate::segment::types::Distance;
+    use crate::segment::vector_storage::dense::volatile_dense_vector_storage::new_volatile_dense_vector_storage;
+    use crate::segment::vector_storage::{DEFAULT_STOPPED, VectorStorage as _};
+
+    fn random_mask(rng: &mut StdRng, len: usize, rate: f64) -> BitVec {
+        let mut mask = BitVec::repeat(false, len);
+        for i in 0..len {
+            if rng.random_bool(rate) {
+                mask.set(i, true);
+            }
+        }
+        mask
+    }
+
+    /// [`BatchFilteredSearcher::peek_top_visible`] must reproduce the iterator
+    /// path exactly for every combination of deletion bitmaps (including
+    /// lengths that are not word multiples and differ from the point count),
+    /// extra masks, and deferred cutoff.
+    #[test]
+    fn peek_top_visible_matches_iter_reference() {
+        const TOTAL: usize = 300;
+        const DIM: usize = 4;
+        const TOP: usize = 20;
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let _scope = ambient::test_guard();
+
+        let mut storage = new_volatile_dense_vector_storage(DIM, Distance::Dot);
+        for i in 0..TOTAL {
+            let vector: Vec<f32> = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+            storage
+                .insert_vector(i as PointOffsetType, vector.as_slice().into())
+                .unwrap();
+        }
+        for i in 0..TOTAL {
+            if rng.random_bool(0.15) {
+                storage.delete_vector(i as PointOffsetType).unwrap();
+            }
+        }
+
+        let queries: Vec<QueryVector> = (0..2)
+            .map(|_| {
+                let v: Vec<f32> = (0..DIM).map(|_| rng.random_range(-1.0..1.0)).collect();
+                v.as_slice().into()
+            })
+            .collect();
+
+        let empty = BitVec::new();
+        let all_live = BitVec::repeat(false, TOTAL);
+        let mut dead_prefix = BitVec::repeat(false, TOTAL);
+        for i in 0..200 {
+            dead_prefix.set(i, true);
+        }
+
+        // (point_deleted, mapping_deleted, shadowed, cutoff)
+        let cases: Vec<(BitVec, BitVec, BitVec, Option<PointOffsetType>)> = vec![
+            // All alive, no extra bitmaps, no cutoff — the fully-live block
+            // fast path.
+            (all_live.clone(), empty.clone(), empty.clone(), None),
+            // Empty point_deleted bitmap: everything counts as deleted.
+            (BitVec::new(), empty.clone(), empty.clone(), None),
+            // Random deletions everywhere; extra bitmaps shorter and longer
+            // than the point count.
+            (
+                random_mask(&mut rng, TOTAL, 0.3),
+                random_mask(&mut rng, 100, 0.5),
+                random_mask(&mut rng, 400, 0.2),
+                None,
+            ),
+            // point_deleted shorter than the storage: tail points excluded.
+            (
+                random_mask(&mut rng, 250, 0.1),
+                empty.clone(),
+                empty.clone(),
+                None,
+            ),
+            // Deferred cutoff mid-word, at zero, and beyond the range.
+            (
+                random_mask(&mut rng, TOTAL, 0.2),
+                random_mask(&mut rng, TOTAL, 0.1),
+                empty.clone(),
+                Some(150),
+            ),
+            (all_live.clone(), empty.clone(), empty.clone(), Some(0)),
+            (all_live.clone(), empty.clone(), empty.clone(), Some(1000)),
+            // Exactly one word.
+            (
+                random_mask(&mut rng, 64, 0.4),
+                empty.clone(),
+                empty.clone(),
+                None,
+            ),
+            // Long fully-dead stretch before the live region.
+            (dead_prefix, empty.clone(), empty.clone(), None),
+        ];
+
+        for (case_idx, (point_deleted, mapping_deleted, shadowed, cutoff)) in
+            cases.iter().enumerate()
+        {
+            let visible =
+                BatchFilteredSearcher::new_for_test(&queries, &storage, point_deleted, TOP)
+                    .peek_top_visible(*cutoff, mapping_deleted, shadowed, &DEFAULT_STOPPED)
+                    .unwrap();
+
+            // Reference: the same visibility predicate applied id by id
+            // through the iterator path (`peek_top_iter` re-checks the
+            // deletion bitmaps itself via `check_vector`).
+            let bound = cutoff.map_or(usize::MAX, |c| c as usize);
+            let ids = (0..TOTAL as PointOffsetType).filter(|&id| {
+                (id as usize) < bound
+                    && !mapping_deleted.get_bit(id as usize).unwrap_or(false)
+                    && !shadowed.get_bit(id as usize).unwrap_or(false)
+            });
+            let reference =
+                BatchFilteredSearcher::new_for_test(&queries, &storage, point_deleted, TOP)
+                    .peek_top_iter(ids, &DEFAULT_STOPPED)
+                    .unwrap();
+
+            assert_eq!(visible, reference, "case {case_idx}");
+        }
     }
 }

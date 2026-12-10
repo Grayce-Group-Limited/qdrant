@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient;
 use crate::common::generic_consts::{AccessPattern, Random};
-use crate::common::mmap::{Advice, AdviceSetting, MmapFlusher};
+use crate::common::mmap::{Advice, AdviceSetting, Flusher};
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFile, Populate, UniversalWrite, UserData};
 
@@ -50,15 +51,9 @@ impl<S: UniversalWrite + Send + 'static> QuantizedChunkedStorage<S> {
         data.clear_cache()
     }
 
-    /// Record slots left in the chunk containing `start`.
-    pub fn get_remaining_chunk_keys(&self, start: PointOffsetType) -> usize {
-        self.data
-            .get_remaining_chunk_keys(start as VectorOffsetType)
-    }
-
     /// Returns multiple continuous vectors given a start `index` and a `count` of vectors to return.
     ///
-    /// This function returns `None` if the vector is out of bounds or is located across multiple chunks.
+    /// This function returns `None` if the vector is out of bounds.
     pub fn get_many<P>(&self, index: PointOffsetType, count: usize) -> Option<Cow<'_, [u8]>>
     where
         P: AccessPattern,
@@ -68,8 +63,7 @@ impl<S: UniversalWrite + Send + 'static> QuantizedChunkedStorage<S> {
 
     /// Batched counterpart of [`Self::get_many`]: invoke `callback` with the
     /// concatenated records of each `(user_data, start, count)` range, batching
-    /// the underlying reads. Like [`Self::get_many`], a range must not
-    /// straddle a chunk boundary.
+    /// the underlying reads.
     pub fn for_each_many<P, U>(
         &self,
         ranges: impl Iterator<Item = (U, PointOffsetType, u32)>,
@@ -80,6 +74,42 @@ impl<S: UniversalWrite + Send + 'static> QuantizedChunkedStorage<S> {
         U: UserData,
     {
         self.data.for_each_vector::<P, _>(ranges, callback)
+    }
+}
+
+impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorageWrite
+    for QuantizedChunkedStorage<S>
+{
+    fn upsert_vector(&mut self, id: PointOffsetType, vector: &[u8]) -> std::io::Result<()> {
+        self.data
+            .insert(id as VectorOffsetType, vector)
+            .map_err(std::io::Error::other)
+    }
+
+    fn is_in_ram_or_mmap() -> bool {
+        ChunkedVectors::<u8, S>::storage_kind().is_in_ram_or_mmap()
+    }
+
+    fn is_cold(&self) -> bool {
+        self.data.is_cold()
+    }
+
+    fn vectors_count(&self) -> usize {
+        self.data.len()
+    }
+
+    fn flusher(&self) -> Flusher {
+        let flusher = self.data.flusher();
+        Box::new(move || {
+            Ok(flusher().map_err(|e| {
+                std::io::Error::other(format!("Failed to flush quantization storage: {e}"))
+            })?)
+        })
+    }
+
+    fn heap_size_bytes(&self) -> usize {
+        let Self { data } = self;
+        data.heap_size_bytes()
     }
 }
 
@@ -98,7 +128,7 @@ impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorage
         &self,
         offsets: &[PointOffsetType],
         mut callback: impl FnMut(usize, Cow<'_, [u8]>),
-    ) {
+    ) -> std::io::Result<()> {
         let offsets = offsets
             .iter()
             .enumerate()
@@ -109,39 +139,21 @@ impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorage
                 callback(index, vector);
                 Ok(())
             })
-            .expect("vectors read");
-    }
-
-    fn upsert_vector(
-        &mut self,
-        id: PointOffsetType,
-        vector: &[u8],
-        hw_counter: &HardwareCounterCell,
-    ) -> std::io::Result<()> {
-        self.data
-            .insert(id as VectorOffsetType, vector, hw_counter)
             .map_err(std::io::Error::other)
     }
 
-    fn is_in_ram_or_mmap() -> bool {
-        ChunkedVectors::<u8, S>::storage_kind().is_in_ram_or_mmap()
-    }
-
-    fn is_on_disk(&self) -> bool {
-        self.data.is_on_disk()
-    }
-
-    fn vectors_count(&self) -> usize {
-        self.data.len()
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        let flusher = self.data.flusher();
-        Box::new(move || {
-            Ok(flusher().map_err(|e| {
-                std::io::Error::other(format!("Failed to flush quantization storage: {e}"))
-            })?)
-        })
+    fn for_each_run(
+        &self,
+        offsets: &[PointOffsetType],
+        mut callback: impl FnMut(usize, usize, Cow<'_, [u8]>),
+    ) -> std::io::Result<()> {
+        for run in crate::quantization::encoded_storage::consecutive_runs(offsets) {
+            let bytes = self
+                .get_many::<Random>(run.start, run.len)
+                .ok_or_else(|| run.unreadable())?;
+            callback(run.first, run.len, bytes);
+        }
+        Ok(())
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -151,16 +163,10 @@ impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorage
     fn immutable_files(&self) -> Vec<PathBuf> {
         self.data.immutable_files()
     }
-
-    fn heap_size_bytes(&self) -> usize {
-        let Self { data } = self;
-        data.heap_size_bytes()
-    }
 }
 
 pub struct QuantizedChunkedStorageBuilder<S: UniversalWrite + Send + 'static = MmapFile> {
     data: ChunkedVectors<u8, S>,
-    hw_counter: HardwareCounterCell,
 }
 
 impl<S: UniversalWrite + Send + 'static> QuantizedChunkedStorageBuilder<S> {
@@ -182,10 +188,7 @@ impl<S: UniversalWrite + Send + 'static> QuantizedChunkedStorageBuilder<S> {
             advice,
             Populate::from(in_ram),
         )?;
-        Ok(Self {
-            data,
-            hw_counter: HardwareCounterCell::disposable(),
-        })
+        Ok(Self { data })
     }
 }
 
@@ -196,10 +199,7 @@ impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorageBuil
     type Error = std::io::Error;
 
     fn build(self) -> std::io::Result<QuantizedChunkedStorage<S>> {
-        let Self {
-            data,
-            hw_counter: _,
-        } = self;
+        let Self { data } = self;
 
         data.flusher()().map_err(|e| {
             std::io::Error::other(format!("Failed to flush quantization storage: {e}"))
@@ -209,8 +209,7 @@ impl<S: UniversalWrite + Send + 'static> crate::quantization::EncodedStorageBuil
     }
 
     fn push_vector_data(&mut self, other: &[u8]) -> std::io::Result<()> {
-        self.data
-            .push(other, &self.hw_counter)
+        ambient::unmeasured(reason("Internal operation"), || self.data.push(other))
             .map(|_| ())
             .map_err(|e| std::io::Error::other(format!("Failed to push vector data: {e}")))
     }

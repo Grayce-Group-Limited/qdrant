@@ -18,11 +18,13 @@ pub mod multi_turbo;
 pub mod read_only;
 pub(crate) mod shared;
 pub mod turbo_vector_storage;
+pub(crate) mod turbo_vectors;
+pub mod update_only;
 
 pub use self::appendable_turbo_vector_storage::{
     AppendableMmapTurboVectorStorage, open_appendable_turbo_vector_storage,
 };
-pub use self::shared::turbo_storage_roundtrip;
+pub use self::shared::{datatype_bits, tq_bits, turbo_storage_roundtrip};
 pub use self::turbo_vector_storage::{
     TurboVectorStorageImpl, open_turbo_vector_storage, open_turbo_vector_storage_with_uring,
 };

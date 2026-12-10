@@ -1,27 +1,26 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use crate::common::universal_io::{MmapFile, MmapFs};
-use crate::segment::common::operation_error::OperationResult;
+use crate::common::ambient;
+use crate::common::reason::Reason;
+use crate::common::universal_io::{MmapFile, MmapFs, UniversalReadFsAsync};
+use parking_lot::RwLock;
+use crate::segment::common::operation_error::{OperationResult, check_process_stopped};
 use crate::segment::data_types::load_profile::LoadProfile;
 use crate::segment::index::UniversalReadExt;
-use parking_lot::RwLock;
 
 use crate::edge::EdgeConfig;
-use crate::edge::read_only::ReadOnlyEdgeShard;
 use crate::edge::read_only::enumerate::{ManifestSegmentEnumerator, SegmentEnumerator};
 use crate::edge::read_only::holder::ReadOnlySegmentHolder;
+use crate::edge::read_only::{ReadOnlyEdgeShard, ReadOnlyEdgeShardPools};
 
 impl ReadOnlyEdgeShard<MmapFile> {
     /// Open a read-only follower over local memory-mapped files, discovering segments from the
     /// leader's segment manifest. Requires the leader to write a manifest (the
     /// `write_segment_manifest` feature flag).
-    ///
-    /// A provided `config` overrides tunables at open, as in [`open`](Self::open). Its
-    /// `max_search_threads` sizes the follower's search pool; without it the pool takes the
-    /// CPU-derived default.
-    pub fn open_mmap(path: &Path, config: Option<EdgeConfig>) -> OperationResult<Self> {
-        Self::open(MmapFs, path, config, None)
+    pub fn open_mmap(path: &Path) -> OperationResult<Self> {
+        Self::open(MmapFs, path, None, None)
     }
 }
 
@@ -51,15 +50,17 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// derived from the segments themselves (see [`EdgeConfig::from_segment_config`]), mirroring the
     /// read-write [`EdgeShard`](crate::EdgeShard)'s fallback. A provided `config` overrides tunable
     /// parameters at open (its `Some` values win over the derived ones; `vectors`/`sparse_vectors`
-    /// are ignored); a [`refresh`](Self::refresh) re-derives the config from the segments alone.
+    /// are ignored); a [`live_reload`](Self::live_reload) re-derives the config from the segments alone.
     /// An empty shard (no segments yet) starts from the provided config (or a default one).
     ///
     /// A `load_profile` — derived from the request this shard is being opened to serve (see
     /// [`LoadProfile`]) — parks the segment components that request won't touch cold instead of
     /// warming them per the persisted segment configs, cutting the cold-start cost. Without one,
     /// loading follows the segment configs alone. The profile also applies to segments a later
-    /// [`refresh`](Self::refresh) discovers: the shard was opened for that one request, so new
+    /// [`live_reload`](Self::live_reload) discovers: the shard was opened for that one request, so new
     /// segments shouldn't load any warmer.
+    ///
+    /// Not cancellable; see [`open_with_cancellation`](Self::open_with_cancellation).
     pub fn open(
         fs: S::Fs,
         path: &Path,
@@ -67,10 +68,72 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         load_profile: Option<LoadProfile>,
     ) -> OperationResult<Self>
     where
-        S::Fs: Send + Sync + Clone + 'static,
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        Self::open_with_cancellation(
+            fs,
+            path,
+            config,
+            load_profile,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Cancellation-aware [`open`](Self::open). Set the shared flag to `true` to cancel.
+    ///
+    /// Cancellation is cooperative, as in
+    /// [`EdgeShardReadWithCancellation`](crate::EdgeShardReadWithCancellation): the flag is checked
+    /// between the stages of the initial load and between segments within a stage. Blocking IO and
+    /// a single segment's load are indivisible and can delay the observation. Once observed, the
+    /// call returns [`OperationError::Cancelled`](segment::common::operation_error::OperationError::Cancelled)
+    /// and never a partially loaded shard. The call never sets or resets the caller's flag.
+    pub fn open_with_cancellation(
+        fs: S::Fs,
+        path: &Path,
+        config: Option<EdgeConfig>,
+        load_profile: Option<LoadProfile>,
+        is_stopped: Arc<AtomicBool>,
+    ) -> OperationResult<Self>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
+    {
+        Self::open_with_pools(
+            fs,
+            path,
+            config,
+            load_profile,
+            Default::default(),
+            is_stopped,
+        )
+    }
+
+    /// Cancellation-aware open with optional caller-owned search and load pools.
+    ///
+    /// Supplied pools are reused for the shard's lifetime, including live reload, and can be
+    /// shared across shards. Each omitted pool is created from `config`; supplied pools retain
+    /// their own size and affinity. Use distinct pools to keep loading off search workers.
+    /// Other behavior matches [`open_with_cancellation`](Self::open_with_cancellation).
+    pub fn open_with_pools(
+        fs: S::Fs,
+        path: &Path,
+        config: Option<EdgeConfig>,
+        load_profile: Option<LoadProfile>,
+        pools: ReadOnlyEdgeShardPools,
+        is_stopped: Arc<AtomicBool>,
+    ) -> OperationResult<Self>
+    where
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
         let enumerator = ManifestSegmentEnumerator::new(fs.clone(), path);
-        Self::open_with_enumerator(fs, path, enumerator, config, load_profile)
+        Self::open_with_enumerator(
+            fs,
+            path,
+            enumerator,
+            config,
+            load_profile,
+            pools,
+            &is_stopped,
+        )
     }
 
     /// Open with an explicit segment [`enumerator`](SegmentEnumerator).
@@ -78,7 +141,7 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
     /// Internal seam: [`open`](Self::open) always discovers via the manifest, but tests inject other
     /// discovery strategies (e.g. a directory scan) here.
     ///
-    /// The initial load is a [`refresh`](Self::refresh) over an empty shard: same discovery, same
+    /// The initial load is a [`live_reload`](Self::live_reload) over an empty shard: same discovery, same
     /// parallel load, same handling of segments that change while being loaded. The manifest is
     /// superset-biased, so segments that cannot be loaded (not yet finalized, already deleted, or
     /// appendable) are skipped rather than failing the open.
@@ -88,19 +151,33 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
         enumerator: impl SegmentEnumerator + 'static,
         config: Option<EdgeConfig>,
         load_profile: Option<LoadProfile>,
+        pools: ReadOnlyEdgeShardPools,
+        is_stopped: &AtomicBool,
     ) -> OperationResult<Self>
     where
-        S::Fs: Send + Sync + Clone + 'static,
+        S::Fs: UniversalReadFsAsync + Send + Sync + Clone + 'static,
     {
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+        check_process_stopped(is_stopped)?;
         let provided_config = config.unwrap_or_default();
 
-        // Segments never carry `max_search_threads` / `search_pool_core`, so the pool is sized and
-        // pinned from the caller-provided config alone: the CPU-derived default unless set.
-        let search_pool = crate::edge::read_view::build_segment_pool(
-            "edge-search",
-            provided_config.search_thread_count(),
-            provided_config.search_pool_core,
-        )?;
+        // Segments do not carry pool tunables. Only build missing pools from the provided config.
+        let search_pool = match pools.search {
+            Some(pool) => pool,
+            None => crate::edge::read_view::build_segment_pool(
+                "edge-search",
+                provided_config.search_thread_count(),
+                provided_config.search_pool_core,
+            )?,
+        };
+        let load_pool = match pools.load {
+            Some(pool) => pool,
+            None => crate::edge::read_view::build_segment_pool(
+                "edge-load",
+                provided_config.search_thread_count(),
+                None,
+            )?,
+        };
 
         let shard = Self {
             path: path.to_path_buf(),
@@ -109,19 +186,22 @@ impl<S: UniversalReadExt + 'static> ReadOnlyEdgeShard<S> {
             segments: RwLock::new(ReadOnlySegmentHolder::default()),
             enumerator: Box::new(enumerator),
             search_pool,
+            load_pool,
             load_profile,
+            live_reload_lock: Default::default(),
         };
-        shard.refresh()?;
+        shard.live_reload_cancellable(is_stopped)?;
 
         // Open-only config overlay: caller-provided tunables win over the segment-derived ones
-        // (`refresh` re-derives from the segments alone — see the `config` field docs). For an
-        // empty shard the refresh left the provided config in place, and the overlay is a no-op.
+        // (`live_reload` re-derives from the segments alone — see the `config` field docs). For an
+        // empty shard the live_reload left the provided config in place, and the overlay is a no-op.
         let derived = shard.config.read().clone();
         *shard.config.write() = Arc::new(merge_follower_config(
             provided_config,
             EdgeConfig::clone(&derived),
         ));
 
+        check_process_stopped(is_stopped)?;
         Ok(shard)
     }
 }

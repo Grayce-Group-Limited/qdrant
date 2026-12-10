@@ -1,0 +1,32 @@
+use crate::common::types::PointOffsetType;
+use crate::common::universal_io::UniversalWriteFs;
+
+use crate::segment::common::operation_error::OperationResult;
+use crate::segment::id_tracker::disk_id_tracker::update_only::UpdateOnlyDiskIdTracker;
+use crate::segment::id_tracker::immutable_id_tracker::update_only::UpdateOnlyImmutableIdTracker;
+use crate::segment::types::PointIdType;
+
+/// The update-only tracker of whichever immutable id-tracker format a segment
+/// holds. Each variant decides where its tombstones go.
+pub enum DeleteOnlyIdTrackerEnum {
+    Immutable(UpdateOnlyImmutableIdTracker),
+    DiskResident(UpdateOnlyDiskIdTracker),
+}
+
+impl DeleteOnlyIdTrackerEnum {
+    /// Retire the given points by marking the slots they occupy in the stored
+    /// deleted mask — the only thing written, the data on those slots stays.
+    pub fn tombstone_points<Fs>(
+        &mut self,
+        fs: &Fs,
+        points: &[(PointIdType, PointOffsetType)],
+    ) -> OperationResult<()>
+    where
+        Fs: UniversalWriteFs,
+    {
+        match self {
+            Self::Immutable(id_tracker) => id_tracker.tombstone_points(fs, points),
+            Self::DiskResident(id_tracker) => id_tracker.tombstone_points(fs, points),
+        }
+    }
+}

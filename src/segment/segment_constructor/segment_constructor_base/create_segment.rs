@@ -4,16 +4,18 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use atomic_refcell::AtomicRefCell;
 use crate::common::defaults::log_load_timing;
 use crate::common::is_alive_lock::IsAliveLock;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::MmapFs;
-use atomic_refcell::AtomicRefCell;
+use crate::common::universal_io::{MmapFs, Populate};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 use super::id_tracker::create_segment_id_tracker;
-use super::paths::{get_payload_index_path, get_vector_index_path, get_vector_storage_path};
+use super::paths::{
+    check_vector_name_path, get_payload_index_path, get_vector_index_path, get_vector_storage_path,
+};
 use super::payload_storage::create_payload_storage;
 use super::sp;
 use super::sparse_vector_index::open_or_create_sparse_vector_index;
@@ -48,6 +50,14 @@ pub(super) fn create_segment(
     stopped: &AtomicBool,
     load_mode: IndexLoadMode,
 ) -> OperationResult<Segment> {
+    for vector_name in config
+        .vector_data
+        .keys()
+        .chain(config.sparse_vector_data.keys())
+    {
+        check_vector_name_path(vector_name)?;
+    }
+
     let started = Instant::now();
     let payload_storage = sp(create_payload_storage(segment_path, config)?);
     log_load_timing(segment_path, "payload_storage", started);
@@ -58,18 +68,33 @@ pub(super) fn create_segment(
     let deferred_internal_id = deferred_internal_id.filter(|_| appendable_flag);
 
     let id_tracker_format = IdTrackerFormat::detect_local(segment_path, appendable_flag);
+    let id_tracker_populate = Populate::from(
+        config
+            .id_tracker_memory_placement()
+            .clamp_to_low_memory()
+            .populate_on_open(),
+    );
     let started = Instant::now();
-    let id_tracker =
-        create_segment_id_tracker(id_tracker_format, segment_path, deferred_internal_id)?;
+    let id_tracker = create_segment_id_tracker(
+        id_tracker_format,
+        segment_path,
+        deferred_internal_id,
+        id_tracker_populate,
+    )?;
     log_load_timing(segment_path, "id_tracker", started);
 
     let mut vector_storages = HashMap::new();
 
     for (vector_name, vector_config) in &config.vector_data {
         let vector_storage_path = get_vector_storage_path(segment_path, vector_name);
+        let vector_index_path = get_vector_index_path(segment_path, vector_name);
 
         let started = Instant::now();
-        let vector_storage = sp(open_vector_storage(vector_config, &vector_storage_path)?);
+        let vector_storage = sp(open_vector_storage(
+            vector_config,
+            &vector_storage_path,
+            &vector_index_path,
+        )?);
         log_load_timing(
             segment_path,
             &format!("vector_storage dense '{vector_name}'"),
@@ -161,6 +186,7 @@ pub(super) fn create_segment(
         payload_storage,
         segment_config: config.clone(),
         error_status: None,
+        pending_changes_logs: Default::default(),
     })
 }
 

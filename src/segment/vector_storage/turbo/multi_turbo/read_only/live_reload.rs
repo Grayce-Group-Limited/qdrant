@@ -1,29 +1,50 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::generic_consts::Random;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::UniversalRead;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use super::ReadOnlyChunkedMultiTurboVectorStorage;
 use crate::segment::common::live_reload::LiveReload;
-use crate::segment::common::operation_error::OperationResult;
+use crate::segment::common::operation_error::{OperationError, OperationResult};
 
 impl<S: UniversalRead> LiveReload for ReadOnlyChunkedMultiTurboVectorStorage<S> {
-    type Fs = S::Fs;
+    type File = S;
+
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        let mut futs = self.storage.live_preload(fs)?;
+        futs.extend(self.offsets.live_preload(fs)?);
+        self.deleted.live_preload(fs)?;
+        Ok(futs)
+    }
 
     /// Reload the vectors and offsets, apply `deleted_points`, and fold in the
     /// persisted deletion of each appended offset — a live point may have a
     /// deleted vector slot recorded only on disk.
-    fn live_reload(
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
-        self.storage
-            .live_reload(fs, deleted_points, new_points, hw_counter)?;
-        self.offsets
-            .live_reload(fs, deleted_points, new_points, hw_counter)?;
+        // Offsets first: they say how many inner records the new points use.
+        self.offsets.live_reload(fs, deleted_points, new_points)?;
+        // Records are appended in point order; the last range determines the end.
+        if let Some(&last_point) = new_points.last() {
+            let offset = self
+                .offsets
+                .get::<Random>(last_point as usize)
+                .and_then(|offsets| offsets.first().copied())
+                .ok_or_else(|| {
+                    OperationError::service_error(format!(
+                        "Offset of published point {last_point} is missing",
+                    ))
+                })?;
+            self.storage
+                .live_reload_to(fs, (offset.offset + offset.count) as usize)?;
+        }
         self.deleted.insert_all(deleted_points);
         self.deleted.reload_appended::<S>(fs, new_points)?;
 

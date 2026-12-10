@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 
 use roaring::RoaringBitmap;
 
-use crate::segment::common::flags::read_only_roaring_flags::ReadOnlyRoaringFlags;
+use crate::segment::common::flags::read_only_flags::ReadOnlyFlags;
 use crate::segment::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::UniversalReadExt;
@@ -21,9 +21,9 @@ mod read_ops;
 /// condition checker / faceting) is shared with the writable variants via
 /// [`BoolIndexRead`][4].
 ///
-/// Each [`ReadOnlyRoaringFlags`] retains its backend `S` so a [`LiveReload`][5]
-/// can reopen the bitslice and apply only the changed positions, instead of
-/// re-materializing the bitmaps from scratch.
+/// Each [`ReadOnlyFlags`] retains its backend `S` so a [`LiveReload`][5]
+/// can reopen the backing files and resync, instead of re-materializing the
+/// bitmaps from scratch.
 ///
 /// [1]: super::mutable_bool_index::MutableBoolIndex
 /// [2]: super::immutable_bool_index::ImmutableBoolIndex
@@ -37,7 +37,7 @@ pub struct ReadOnlyBoolIndex<S: UniversalReadExt> {
     ///
     /// Deriving them eagerly would force both bitmaps to materialize at open,
     /// scanning each flags file end to end — exactly what the lazy
-    /// [`ReadOnlyRoaringFlags`] bitmap exists to avoid. [`LiveReload`][1]
+    /// [`ReadOnlyFlags`] bitmap exists to avoid. [`LiveReload`][1]
     /// refreshes them in place if they are present, and leaves them unset
     /// otherwise.
     ///
@@ -59,9 +59,9 @@ pub(super) struct BoolCounts {
 
 pub(super) struct ReadOnlyStorage<S: UniversalReadExt> {
     /// Points which have at least one `true` value
-    pub(super) trues_flags: ReadOnlyRoaringFlags<S>,
+    pub(super) trues_flags: ReadOnlyFlags<S>,
     /// Points which have at least one `false` value
-    pub(super) falses_flags: ReadOnlyRoaringFlags<S>,
+    pub(super) falses_flags: ReadOnlyFlags<S>,
 }
 
 impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
@@ -117,13 +117,14 @@ impl<S: UniversalReadExt> ReadOnlyBoolIndex<S> {
 
 #[cfg(test)]
 mod tests {
-    use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
-    use crate::common::counter::hardware_counter::HardwareCounterCell;
+    use crate::common::ambient;
+    use crate::common::bitvec::BitSlice;
     use crate::common::sorted_slice::SortedSlice;
     use crate::common::universal_io::{
-        CachedFs, CachedReadFs, MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFileOps,
+        CachedFs, CachedReadFs, MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFs,
     };
     use itertools::Itertools as _;
+    use rstest::rstest;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -152,7 +153,6 @@ mod tests {
     #[test]
     fn read_only_bool_index_round_trip() {
         let dir = TempDir::with_prefix("read_only_bool_index").unwrap();
-        let hw_counter = HardwareCounterCell::new();
 
         // Same fixture as the writable `load_from_disk` test: 12 points, of
         // which 9 carry a bool value (entries 7/8/9 — null/number/string —
@@ -174,7 +174,7 @@ mod tests {
 
         let mut builder = MutableBoolIndex::builder(dir.path()).unwrap();
         for (i, value) in fixture.iter().enumerate() {
-            builder.add_point(i as u32, &[value], &hw_counter).unwrap();
+            builder.add_point(i as u32, &[value]).unwrap();
         }
         let index = builder.finalize().unwrap();
         index.flusher()().unwrap();
@@ -185,16 +185,16 @@ mod tests {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
         let fs = RoFs::from_context(Default::default()).unwrap();
 
-        let index = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path())
-            .unwrap()
-            .unwrap();
+        let index =
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .unwrap()
+                .unwrap();
 
-        let hw_acc = HwMeasurementAcc::new();
-        let hw_counter = hw_acc.get_counter_cell();
+        let _scope = ambient::test_guard();
 
         assert_eq!(
             index
-                .filter(&match_bool(false), &hw_counter)
+                .filter(&match_bool(false))
                 .unwrap()
                 .unwrap()
                 .collect_vec(),
@@ -202,7 +202,7 @@ mod tests {
         );
         assert_eq!(
             index
-                .filter(&match_bool(true), &hw_counter)
+                .filter(&match_bool(true))
                 .unwrap()
                 .unwrap()
                 .collect_vec(),
@@ -230,19 +230,18 @@ mod tests {
     /// in-memory bitmap in place, or — when nothing has materialized it yet —
     /// leave it alone and let the eventual scan read the updated file. Both must
     /// land on the same state, so both are exercised.
-    #[test]
-    fn live_reload_matches_fresh_open_materialized() {
-        live_reload_matches_fresh_open(true);
-    }
+    #[rstest]
+    #[case(true, false)]
+    #[case(true, true)]
+    #[case(false, false)]
+    #[case(false, true)]
+    fn live_reload_matches_fresh_open(
+        #[case] materialize_before_reload: bool,
+        #[case] preload: bool,
+    ) {
+        use crate::common::universal_io::{CachedFs, CachedReadFs};
 
-    #[test]
-    fn live_reload_matches_fresh_open_lazy() {
-        live_reload_matches_fresh_open(false);
-    }
-
-    fn live_reload_matches_fresh_open(materialize_before_reload: bool) {
         let dir = TempDir::with_prefix("read_only_bool_index_live_reload").unwrap();
-        let hw_counter = HardwareCounterCell::new();
 
         // Initial on-disk state: points 0..=5.
         let initial = [
@@ -255,7 +254,7 @@ mod tests {
         ];
         let mut builder = MutableBoolIndex::builder(dir.path()).unwrap();
         for (i, value) in initial.iter().enumerate() {
-            builder.add_point(i as u32, &[value], &hw_counter).unwrap();
+            builder.add_point(i as u32, &[value]).unwrap();
         }
         let mut index = builder.finalize().unwrap();
         index.flusher()().unwrap();
@@ -264,9 +263,10 @@ mod tests {
         let fs = RoFs::from_context(Default::default()).unwrap();
 
         // Read-only view of points 0..=5, taken before the writer continues.
-        let mut reloaded = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path())
-            .unwrap()
-            .unwrap();
+        let mut reloaded =
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .unwrap()
+                .unwrap();
 
         if materialize_before_reload {
             // Pull both bitmaps into memory, so the reload below takes its
@@ -284,17 +284,23 @@ mod tests {
         // only through the reopened bitslice.
         index.remove_point(1).unwrap();
         index.remove_point(2).unwrap();
-        index.add_point(6, &[&json!(true)], &hw_counter).unwrap();
-        index.add_point(7, &[&json!(false)], &hw_counter).unwrap();
-        index.add_point(1100, &[&json!(true)], &hw_counter).unwrap();
+        index.add_point(6, &[&json!(true)]).unwrap();
+        index.add_point(7, &[&json!(false)]).unwrap();
+        index.add_point(1100, &[&json!(true)]).unwrap();
         index.flusher()().unwrap();
 
+        // `CachedFs` passes opens through until a snapshot is taken, so the
+        // non-preload path reloads over it untouched.
+        let mut cached_fs = CachedFs::new(fs.clone(), dir.path()).unwrap();
+        if preload {
+            cached_fs.cache_file_info().unwrap();
+            reloaded.live_preload(&cached_fs).unwrap();
+        }
         reloaded
             .live_reload(
-                &fs,
+                &cached_fs,
                 &SortedSlice::new(&[1, 2]).unwrap(),
                 &SortedSlice::new(&[6, 7, 1100]).unwrap(),
-                &hw_counter,
             )
             .unwrap();
 
@@ -302,30 +308,30 @@ mod tests {
         // counts never computed stay that way, so the reload forced no scan.
         assert_eq!(reloaded.counts.get().is_some(), materialize_before_reload);
 
-        let fresh = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path())
-            .unwrap()
-            .unwrap();
+        let fresh =
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .unwrap()
+                .unwrap();
 
-        let hw_acc = HwMeasurementAcc::new();
-        let hw = hw_acc.get_counter_cell();
+        let _scope = ambient::test_guard();
 
         let reloaded_true = reloaded
-            .filter(&match_bool(true), &hw)
+            .filter(&match_bool(true))
             .unwrap()
             .unwrap()
             .collect_vec();
         let reloaded_false = reloaded
-            .filter(&match_bool(false), &hw)
+            .filter(&match_bool(false))
             .unwrap()
             .unwrap()
             .collect_vec();
         let fresh_true = fresh
-            .filter(&match_bool(true), &hw)
+            .filter(&match_bool(true))
             .unwrap()
             .unwrap()
             .collect_vec();
         let fresh_false = fresh
-            .filter(&match_bool(false), &hw)
+            .filter(&match_bool(false))
             .unwrap()
             .unwrap()
             .collect_vec();
@@ -333,7 +339,7 @@ mod tests {
         // Exact cardinality reads the cached `trues_count` / `falses_count`, so
         // it proves those were refreshed on reload (not just the bitmaps).
         let card = |idx: &ReadOnlyBoolIndex<ReadOnly<MmapFile>>, value| {
-            idx.estimate_cardinality(&match_bool(value), &hw)
+            idx.estimate_cardinality(&match_bool(value))
                 .unwrap()
                 .unwrap()
                 .exp
@@ -362,6 +368,97 @@ mod tests {
     /// A partial on-disk layout — exactly one of the `trues` / `falses` flag
     /// directories present — is corrupt storage: `open` surfaces an error in
     /// either direction, rather than silently reporting a missing index.
+    /// Deleted points are cleared like in the writable immutable index: when the index
+    /// opens, and on live reload.
+    #[test]
+    fn deleted_points_are_cleared_like_immutable_index() {
+        use crate::common::bitvec::BitVec;
+
+        use super::super::immutable_bool_index::ImmutableBoolIndex;
+
+        let dir = TempDir::with_prefix("read_only_bool_index_deleted").unwrap();
+        let fixture = [json!(true), json!(false), json!([true, false]), json!(true)];
+        let mut builder = ImmutableBoolIndex::builder(dir.path()).unwrap();
+        for (i, value) in fixture.iter().enumerate() {
+            builder.add_point(i as u32, &[value]).unwrap();
+        }
+        drop(builder.finalize().unwrap());
+
+        let mut deleted = BitVec::repeat(false, fixture.len());
+        deleted.set(2, true);
+        type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
+        let fs = RoFs::from_context(Default::default()).unwrap();
+        let mut writable = ImmutableBoolIndex::open(dir.path(), &deleted)
+            .unwrap()
+            .unwrap();
+        let mut read_only =
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), &deleted)
+                .unwrap()
+                .unwrap();
+
+        // Deleted points don't make the open read the flags
+        assert!(
+            read_only
+                .storage
+                .trues_flags
+                .bitmap_if_materialized()
+                .is_none()
+        );
+        assert!(
+            read_only
+                .storage
+                .falses_flags
+                .bitmap_if_materialized()
+                .is_none()
+        );
+
+        let _scope = ambient::test_guard();
+        let reads = |index: &dyn Fn(bool) -> Vec<u32>, counts: (usize, usize, usize)| {
+            (index(true), index(false), counts)
+        };
+        let assert_same = |writable: &ImmutableBoolIndex, read_only: &ReadOnlyBoolIndex<_>| {
+            assert_eq!(
+                reads(
+                    &|value| writable
+                        .filter(&match_bool(value))
+                        .unwrap()
+                        .unwrap()
+                        .collect(),
+                    (
+                        writable.count_indexed_points().unwrap(),
+                        writable.trues_count().unwrap(),
+                        writable.falses_count().unwrap(),
+                    ),
+                ),
+                reads(
+                    &|value| read_only
+                        .filter(&match_bool(value))
+                        .unwrap()
+                        .unwrap()
+                        .collect(),
+                    (
+                        read_only.count_indexed_points().unwrap(),
+                        read_only.trues_count().unwrap(),
+                        read_only.falses_count().unwrap(),
+                    ),
+                ),
+            );
+        };
+        assert_same(&writable, &read_only);
+        assert_eq!(read_only.count_indexed_points().unwrap(), 3);
+
+        writable.remove_point(0).unwrap();
+        read_only
+            .live_reload(
+                &fs,
+                &SortedSlice::new(&[0]).unwrap(),
+                &SortedSlice::new(&[]).unwrap(),
+            )
+            .unwrap();
+        assert_same(&writable, &read_only);
+        assert_eq!(read_only.count_indexed_points().unwrap(), 2);
+    }
+
     #[test]
     fn open_inconsistent_storage_errors() {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
@@ -369,10 +466,9 @@ mod tests {
 
         let build = || {
             let dir = TempDir::with_prefix("read_only_bool_inconsistent").unwrap();
-            let hw_counter = HardwareCounterCell::new();
             let mut builder = MutableBoolIndex::builder(dir.path()).unwrap();
             let value = json!(true);
-            builder.add_point(0, &[&value], &hw_counter).unwrap();
+            builder.add_point(0, &[&value]).unwrap();
             let index = builder.finalize().unwrap();
             index.flusher()().unwrap();
             dir
@@ -381,12 +477,18 @@ mod tests {
         // `trues` present, `falses` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(FALSES_DIRNAME)).unwrap();
-        assert!(ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path()).is_err());
+        assert!(
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .is_err()
+        );
 
         // `falses` present, `trues` removed.
         let dir = build();
         fs_err::remove_dir_all(dir.path().join(TRUES_DIRNAME)).unwrap();
-        assert!(ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path()).is_err());
+        assert!(
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .is_err()
+        );
     }
 
     /// Opening must not read the flags files — that whole-file scan is the cost
@@ -398,11 +500,10 @@ mod tests {
     #[test]
     fn open_does_not_materialize_bitmaps() {
         let dir = TempDir::with_prefix("read_only_bool_index_lazy").unwrap();
-        let hw_counter = HardwareCounterCell::new();
 
         let mut builder = MutableBoolIndex::builder(dir.path()).unwrap();
         let value = json!(true);
-        builder.add_point(0, &[&value], &hw_counter).unwrap();
+        builder.add_point(0, &[&value]).unwrap();
         let index = builder.finalize().unwrap();
         index.flusher()().unwrap();
         drop(index);
@@ -410,9 +511,10 @@ mod tests {
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
         let fs = RoFs::from_context(Default::default()).unwrap();
 
-        let index = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path())
-            .unwrap()
-            .unwrap();
+        let index =
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&fs, dir.path(), BitSlice::empty())
+                .unwrap()
+                .unwrap();
 
         // Neither bitmap is in RAM, and the derived counts are not computed.
         assert!(index.storage.trues_flags.bitmap_if_materialized().is_none());
@@ -451,13 +553,12 @@ mod tests {
     #[test]
     fn preopen_then_open_through_cached_fs() {
         let dir = TempDir::with_prefix("read_only_bool_index_preopen").unwrap();
-        let hw_counter = HardwareCounterCell::new();
 
         // Points 0..=2: true, false, both.
         let fixture = [json!(true), json!(false), json!([true, false])];
         let mut builder = MutableBoolIndex::builder(dir.path()).unwrap();
         for (i, value) in fixture.iter().enumerate() {
-            builder.add_point(i as u32, &[value], &hw_counter).unwrap();
+            builder.add_point(i as u32, &[value]).unwrap();
         }
         let index = builder.finalize().unwrap();
         index.flusher()().unwrap();
@@ -477,20 +578,24 @@ mod tests {
             )
             .unwrap()
         );
+        futures::executor::block_on(cached_fs.wait_all());
 
         // Everything `open` reads must now come from the prefetch pool.
         fs_err::remove_dir_all(dir.path().join(TRUES_DIRNAME)).unwrap();
         fs_err::remove_dir_all(dir.path().join(FALSES_DIRNAME)).unwrap();
 
-        let index = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&cached_fs, dir.path())
-            .unwrap()
-            .unwrap();
+        let index = ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(
+            &cached_fs,
+            dir.path(),
+            BitSlice::empty(),
+        )
+        .unwrap()
+        .unwrap();
 
-        let hw_acc = HwMeasurementAcc::new();
-        let hw_counter = hw_acc.get_counter_cell();
+        let _scope = ambient::test_guard();
         assert_eq!(
             index
-                .filter(&match_bool(true), &hw_counter)
+                .filter(&match_bool(true))
                 .unwrap()
                 .unwrap()
                 .collect_vec(),
@@ -498,7 +603,7 @@ mod tests {
         );
         assert_eq!(
             index
-                .filter(&match_bool(false), &hw_counter)
+                .filter(&match_bool(false))
                 .unwrap()
                 .unwrap()
                 .collect_vec(),
@@ -520,9 +625,13 @@ mod tests {
             .unwrap()
         );
         assert!(
-            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(&empty_fs, empty.path())
-                .unwrap()
-                .is_none()
+            ReadOnlyBoolIndex::<ReadOnly<MmapFile>>::open(
+                &empty_fs,
+                empty.path(),
+                BitSlice::empty()
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

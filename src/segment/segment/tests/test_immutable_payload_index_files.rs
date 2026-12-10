@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::AtomicBool;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient;
+use crate::common::flags::FeatureFlags;
 use crate::common::types::DeferredBehavior;
 use ordered_float::OrderedFloat;
 use serde_json::json;
@@ -81,7 +82,7 @@ fn make_payload(i: usize) -> Payload {
 }
 
 fn build_immutable_segment_with_indexed_payload(segments_path: &Path, temp_path: &Path) -> Segment {
-    let hw = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     // Step 1: appendable source segment with payload + field indices.
     let source_dir = Builder::new().prefix("source_seg").tempdir().unwrap();
@@ -102,6 +103,7 @@ fn build_immutable_segment_with_indexed_payload(segments_path: &Path, temp_path:
             )]),
             sparse_vector_data: Default::default(),
             payload_storage_type: Default::default(),
+            id_tracker_memory: None,
         },
         None,
         true,
@@ -113,9 +115,9 @@ fn build_immutable_segment_with_indexed_payload(segments_path: &Path, temp_path:
         let vectors = NamedVectors::from_ref(DEFAULT_VECTOR_NAME, vec.as_slice().into());
         let point_id = (i as u64 + 1).into();
         let op_num = (i + 1) as u64;
-        source.upsert_point(op_num, point_id, vectors, &hw).unwrap();
+        source.upsert_point(op_num, point_id, vectors).unwrap();
         source
-            .set_full_payload(op_num, point_id, &make_payload(i), &hw)
+            .set_full_payload(op_num, point_id, &make_payload(i))
             .unwrap();
     }
 
@@ -126,7 +128,6 @@ fn build_immutable_segment_with_indexed_payload(segments_path: &Path, temp_path:
                 op_num,
                 &JsonPath::new(name),
                 Some(&PayloadFieldSchema::FieldType(*schema)),
-                &hw,
             )
             .unwrap();
     }
@@ -149,14 +150,18 @@ fn build_immutable_segment_with_indexed_payload(segments_path: &Path, temp_path:
         )]),
         sparse_vector_data: Default::default(),
         payload_storage_type: Default::default(),
+        id_tracker_memory: None,
     };
     assert!(!target_config.is_appendable());
 
-    let mut builder =
-        SegmentBuilder::new(temp_path, &target_config, &HnswGlobalConfig::default()).unwrap();
-    builder
-        .update(&[&source], &AtomicBool::new(false), &hw)
-        .unwrap();
+    let mut builder = SegmentBuilder::new(
+        temp_path,
+        &target_config,
+        &HnswGlobalConfig::default(),
+        FeatureFlags::default(),
+    )
+    .unwrap();
+    builder.update(&[&source], &AtomicBool::new(false)).unwrap();
 
     let segment = builder.build_for_test(segments_path);
     assert!(!segment.appendable_flag);
@@ -335,7 +340,7 @@ fn indexed_queries() -> Vec<IndexedQuery> {
 /// For each indexed query, run `read_filtered` and assert the returned count
 /// matches the count predicted from the live set.
 fn assert_query_counts(segment: &Segment, live: &[bool], queries: &[IndexedQuery], stage: &str) {
-    let hw = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
     for q in queries {
         let actual = segment
             .read_filtered(
@@ -343,7 +348,6 @@ fn assert_query_counts(segment: &Segment, live: &[bool], queries: &[IndexedQuery
                 None,
                 Some(&q.filter),
                 &AtomicBool::new(false),
-                &hw,
                 DeferredBehavior::WithDeferred,
             )
             .unwrap();
@@ -418,11 +422,11 @@ fn payload_index_files_are_immutable_after_build() {
     // Operation 1: runtime point deletions. delete_point lives on
     // NonAppendableSegmentEntry — it routes through the in-memory id_tracker
     // bitvec only and must not touch payload_index/ files.
-    let hw = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
     let mut op_num = 1_000_u64;
     for (i, alive) in live.iter_mut().enumerate().take(NUM_POINTS / 2) {
         segment
-            .delete_point(op_num, ((i as u64) + 1).into(), &hw)
+            .delete_point(op_num, ((i as u64) + 1).into())
             .unwrap();
         *alive = false;
         op_num += 1;
@@ -445,8 +449,14 @@ fn payload_index_files_are_immutable_after_build() {
     // an index state that still answers queries correctly given the runtime
     // deletion bitvec.
     drop(segment);
-    let mut reloaded =
-        load_segment(&segment_path, segment_uuid, None, &AtomicBool::new(false)).unwrap();
+    let mut reloaded = load_segment(
+        &segment_path,
+        segment_uuid,
+        None,
+        &AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
     let after_reload = snapshot_dir(&payload_index_dir);
     assert_snapshots_equal(&baseline, &after_reload, "after reload");
     assert_query_counts(&reloaded, &live, &queries, "after reload");
@@ -454,7 +464,7 @@ fn payload_index_files_are_immutable_after_build() {
     // Operation 4: more deletes + flush after reload. Same expectation.
     for (i, alive) in live.iter_mut().enumerate().skip(NUM_POINTS / 2) {
         reloaded
-            .delete_point(op_num, ((i as u64) + 1).into(), &hw)
+            .delete_point(op_num, ((i as u64) + 1).into())
             .unwrap();
         *alive = false;
         op_num += 1;
@@ -481,9 +491,7 @@ fn payload_index_files_are_immutable_after_build() {
 #[rstest::rstest]
 #[case::regular(crate::segment::types::SnapshotFormat::Regular)]
 #[case::streamable(crate::segment::types::SnapshotFormat::Streamable)]
-fn snapshot_roundtrip_recovers_block_index_sidecars(
-    #[case] format: crate::segment::types::SnapshotFormat,
-) {
+fn snapshot_roundtrip_recovers_block_index_sidecars(#[case] format: crate::segment::types::SnapshotFormat) {
     use crate::common::tar_ext;
     use crate::common::tar_unpack::tar_unpack_file;
     use fs_err::File;
@@ -560,6 +568,7 @@ fn snapshot_roundtrip_recovers_block_index_sidecars(
         uuid::Uuid::nil(),
         None,
         &AtomicBool::new(false),
+        false,
     )
     .unwrap();
 

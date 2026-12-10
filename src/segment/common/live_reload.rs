@@ -1,6 +1,6 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalRead, UniversalReadFs};
 
 use crate::segment::common::operation_error::OperationResult;
 
@@ -28,17 +28,22 @@ use crate::segment::common::operation_error::OperationResult;
 ///
 /// [`UniversalRead`]: common::universal_io::UniversalRead
 pub(crate) trait LiveReload {
-    /// Filesystem context (`S::Fs` of the backing [`UniversalRead`]) used to
-    /// re-read on-disk state during a reload.
-    ///
-    /// [`UniversalRead`]: common::universal_io::UniversalRead
-    type Fs;
+    type File: UniversalRead;
 
-    fn live_reload(
+    /// Stage everything the next [`Self::live_reload`] needs: schedule
+    /// reopens on kept handles, (re)schedule prefetches for swapped and new
+    /// files. Shared access; must not wait on any fetch. Returns the futures
+    /// driving the staged fetches — the caller polls them, concurrently
+    /// across components, and skips the reload if any resolves to an error.
+    fn live_preload<Fs: CachedReadFs<File = Self::File>>(
+        &self,
+        cached_fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>>;
+
+    fn live_reload<Fs: UniversalReadFs<File = Self::File>>(
         &mut self,
-        fs: &Self::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()>;
 }

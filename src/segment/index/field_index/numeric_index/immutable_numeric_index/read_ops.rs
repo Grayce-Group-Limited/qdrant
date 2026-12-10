@@ -1,7 +1,6 @@
 use std::ops::Bound;
 
 use crate::blobstore::Blob;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalRead;
 
@@ -12,7 +11,7 @@ use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::field_index::histogram::Histogram;
 use crate::segment::index::field_index::numeric_point::{Numericable, Point};
 use crate::segment::index::field_index::on_disk_point_to_values::StoredValue;
-use crate::segment::index::payload_config::StorageType;
+use crate::segment::index::payload_config::{ImmutableLayout, StorageType};
 
 impl<T, S> ImmutableNumericIndex<T, S>
 where
@@ -44,9 +43,8 @@ where
         &self,
         idx: PointOffsetType,
         check_fn: impl Fn(&T) -> bool,
-        _hw_counter: &HardwareCounterCell,
-    ) -> bool {
-        self.point_to_values.check_values_any(idx, |v| check_fn(v))
+    ) -> OperationResult<bool> {
+        Ok(self.point_to_values.check_values_any(idx, |v| check_fn(v)))
     }
 
     fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
@@ -66,7 +64,6 @@ where
         &'a self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-        _hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<impl Iterator<Item = PointOffsetType> + 'a> {
         Ok(self
             .map
@@ -86,12 +83,10 @@ where
     }
 
     /// Cheap `O(log n)` boundary search over the precomputed sorted vector.
-    /// In-memory, so `hw_counter` is unused.
     fn values_range_size(
         &self,
         start_bound: Bound<Point<T>>,
         end_bound: Bound<Point<T>>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<usize> {
         let iterator = self.map.values_range(start_bound, end_bound);
         Ok(iterator.end_index - iterator.start_index)
@@ -110,7 +105,9 @@ where
     }
 
     fn storage_type(&self) -> StorageType {
-        StorageType::Mmap { is_on_disk: false }
+        StorageType::Mmap {
+            layout: ImmutableLayout::Heap,
+        }
     }
 
     /// Approximate RAM usage in bytes for in-memory structures (cached at construction).

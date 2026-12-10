@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -25,7 +26,21 @@ impl EdgeShard {
     /// Run shard optimizers in-process and blocking until no more optimization plans are produced.
     ///
     /// This is synchronous and does not spawn background optimization workers.
+    /// Each optimization gets the full number of indexing threads it asks for.
     pub fn optimize(&self) -> OperationResult<bool> {
+        let num_indexing_threads =
+            max_num_indexing_threads(&self.config().segment_optimizer_config());
+        self.optimize_with_budget(ResourceBudget::new(
+            num_indexing_threads,
+            num_indexing_threads,
+        ))
+    }
+
+    /// Like [`optimize`](Self::optimize), but takes CPU/IO for each optimization from `budget`.
+    ///
+    /// Blocks until `budget` has a permit available, so a clone of one budget shared between
+    /// concurrent calls (e.g. across shards) caps their combined resource usage.
+    pub fn optimize_with_budget(&self, budget: ResourceBudget) -> OperationResult<bool> {
         let optimizers = self.build_blocking_optimizers();
         let stopped = AtomicBool::new(false);
         let mut optimized_any = false;
@@ -43,11 +58,8 @@ impl EdgeShard {
             let mut optimized_in_iteration = false;
 
             for (optimizer, segment_ids) in planned {
-                let num_indexing_threads = optimizer.num_indexing_threads();
-                let desired_io = num_indexing_threads;
-                // Bypass budget in Edge, always allocate the full desired IO for the optimizer.
-                let budget = ResourceBudget::new(num_indexing_threads, desired_io);
-                let permit = budget.try_acquire(0, desired_io).ok_or_else(|| {
+                let desired_io = optimizer.num_indexing_threads();
+                let permit = budget.acquire(0, desired_io, &stopped).ok_or_else(|| {
                     OperationError::service_error(format!(
                         "failed to acquire resource permit for {} optimizer",
                         optimizer.name(),
@@ -60,7 +72,7 @@ impl EdgeShard {
                     segment_ids,
                     Uuid::new_v4(),
                     permit,
-                    budget,
+                    budget.clone(),
                     &stopped,
                     progress,
                     Box::new(|| ()),
@@ -161,22 +173,28 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
 
+    use fs_err as fs;
     use crate::segment::data_types::vectors::{VectorInternal, VectorStructInternal};
-    use crate::segment::types::{Distance, ExtendedPointId, WithPayloadInterface, WithVector};
-    use crate::shard::operations::CollectionUpdateOperations::{
-        PointOperation, VectorNameOperation,
+    use crate::segment::json_path::JsonPath;
+    use crate::segment::types::{
+        Distance, ExtendedPointId, PayloadFieldSchema, PayloadSchemaType, WithPayloadInterface,
+        WithVector,
     };
-    use crate::shard::operations::VectorNameOperations;
+    use crate::shard::operations::CollectionUpdateOperations::{
+        FieldIndexOperation, PointOperation, VectorNameOperation,
+    };
     use crate::shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
     use crate::shard::operations::point_ops::PointOperations::{DeletePoints, UpsertPoints};
     use crate::shard::operations::point_ops::{PointStructPersisted, VectorStructPersisted};
     use crate::shard::operations::vector_name_ops::DeleteVectorName;
+    use crate::shard::operations::{CreateIndex, FieldIndexOperations, VectorNameOperations};
     use crate::shard::optimizers::config::default_segment_number;
-    use fs_err as fs;
     use uuid::Uuid;
 
     use crate::edge::config::vectors::EdgeVectorParams;
-    use crate::edge::{CountRequest, EdgeConfig, EdgeShard, RetrieveRequestBuilder};
+    use crate::edge::{
+        CountRequest, EdgeConfig, EdgeOptimizersConfig, EdgeShard, RetrieveRequestBuilder,
+    };
 
     const VECTOR_NAME: &str = "edge-test-vector";
 
@@ -828,6 +846,83 @@ mod tests {
 
     /// Retrieve points by ID and verify each one is present with the correct
     /// vector value. Every test point was created with vector `[id as f32]`.
+    /// A shard loaded with only immutable segments gets a fresh appendable one that carries the
+    /// immutable segments' payload indexes, so writes stay indexed instead of falling back to
+    /// full scans until the next merge.
+    #[cfg_attr(target_os = "windows", ignore = "slow on Windows, not OS-specific")]
+    #[test]
+    fn appendable_segment_created_on_load_inherits_payload_indexes() {
+        let dir = tempfile::Builder::new()
+            .prefix("edge-load-inherit-indexes")
+            .tempdir()
+            .unwrap();
+
+        // Lowered indexing threshold makes the vacuum rebuild non-appendable.
+        let config = EdgeConfig {
+            optimizers: Some(EdgeOptimizersConfig {
+                deleted_threshold: Some(0.2),
+                vacuum_min_vector_number: Some(1),
+                indexing_threshold: Some(1),
+                ..EdgeOptimizersConfig::default()
+            }),
+            ..test_config()
+        };
+        let field: JsonPath = "k".parse().unwrap();
+        let schema = PayloadFieldSchema::FieldType(PayloadSchemaType::Integer);
+
+        let shard = EdgeShard::new(dir.path(), config).unwrap();
+        shard
+            .update(FieldIndexOperation(FieldIndexOperations::CreateIndex(
+                CreateIndex {
+                    field_name: field.clone(),
+                    field_schema: Some(schema.clone()),
+                },
+            )))
+            .unwrap();
+        let points = (1..=1000).map(point).collect::<Vec<_>>();
+        shard
+            .update(PointOperation(UpsertPoints(PointsList(points))))
+            .unwrap();
+        let deleted_ids = (1..=300).map(ExtendedPointId::NumId).collect();
+        shard
+            .update(PointOperation(DeletePoints { ids: deleted_ids }))
+            .unwrap();
+        assert!(shard.optimize().unwrap(), "expected a vacuum to run");
+
+        // Wipe the (empty) appendable CoW segment so the reload has to create one.
+        let appendable_dirs = shard
+            .segments
+            .read()
+            .iter()
+            .filter(|(_, segment)| segment.get().read().is_appendable())
+            .map(|(_, segment)| segment.get().read().data_path())
+            .collect::<Vec<_>>();
+        assert!(!appendable_dirs.is_empty());
+        drop(shard);
+        for segment_dir in appendable_dirs {
+            fs::remove_dir_all(segment_dir).unwrap();
+        }
+
+        let reopened = EdgeShard::load(dir.path(), None).unwrap();
+        assert_eq!(reopened.count(CountRequest::new()).unwrap(), 700);
+
+        let segments = reopened.segments.read();
+        let mut seen_appendable = false;
+        for (_, segment) in segments.iter() {
+            let segment = segment.get().read();
+            if segment.is_appendable() {
+                seen_appendable = true;
+            }
+            assert_eq!(
+                segment.get_indexed_fields().get(&field),
+                Some(&schema),
+                "segment {} lost the payload index",
+                segment.data_path().display(),
+            );
+        }
+        assert!(seen_appendable, "load must create an appendable segment");
+    }
+
     fn assert_points_retrievable_with_vectors(shard: &EdgeShard, ids: &[u64]) {
         let point_ids = ids
             .iter()
@@ -869,6 +964,8 @@ mod tests {
     fn test_config() -> EdgeConfig {
         EdgeConfig {
             on_disk_payload: Some(false),
+            payload_memory: None,
+            id_tracker_memory: None,
             vectors: HashMap::from([(
                 VECTOR_NAME.to_string(),
                 EdgeVectorParams {
@@ -878,6 +975,7 @@ mod tests {
                     multivector_config: None,
                     datatype: None,
                     on_disk: None,
+                    memory: None,
                     hnsw_config: None,
                 },
             )]),
@@ -886,6 +984,7 @@ mod tests {
             quantization_config: None,
             optimizers: None,
             wal_options: None,
+            wal_enabled: None,
             max_search_threads: None,
             search_pool_core: None,
         }
@@ -903,6 +1002,7 @@ mod tests {
             multivector_config: None,
             datatype: None,
             on_disk: None,
+            memory: None,
             hnsw_config: None,
         };
         EdgeConfig {

@@ -1,7 +1,8 @@
+use bytemuck::TransparentWrapper;
 use crate::common::typelevel::{TBool, TOption};
 use crate::common::types::{PointOffsetType, ScoreType};
-use bytemuck::TransparentWrapper;
 
+use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::primitive::PrimitiveVectorElement;
 use crate::segment::data_types::vectors::TypedMultiDenseVectorRef;
 use crate::segment::spaces::metric::Metric;
@@ -20,29 +21,22 @@ pub mod turbo_multi_query_scorer;
 pub mod turbo_query_scorer;
 
 pub trait QueryScorer {
-    fn score_stored(&self, idx: PointOffsetType) -> ScoreType;
-
     /// Score a batch of points
     ///
-    /// Enables underlying storage to optimize pre-fetching of data
-    fn score_stored_batch(&self, ids: &[PointOffsetType], scores: &mut [ScoreType]);
+    /// Enables underlying storage to optimize pre-fetching of data.
+    /// Fallible because the vectors may come from remote storage. A single
+    /// point is scored as a batch of one, see
+    /// [`RawScorer::score_point`](crate::vector_storage::RawScorer::score_point).
+    fn score_stored_batch(
+        &self,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
 
     fn score_internal(&self, point_a: PointOffsetType, point_b: PointOffsetType) -> ScoreType;
 
     type SupportsBytes: TBool;
     fn score_bytes(&self, _: Self::SupportsBytes, bytes: &[u8]) -> ScoreType;
-}
-
-pub fn default_score_stored_batch<Q: QueryScorer + ?Sized>(
-    this: &Q,
-    ids: &[u32],
-    scores: &mut [f32],
-) {
-    debug_assert_eq!(ids.len(), scores.len());
-
-    for (idx, id) in ids.iter().enumerate() {
-        scores[idx] = this.score_stored(*id);
-    }
 }
 
 pub trait QueryScorerBytes {
@@ -113,7 +107,7 @@ fn score_multi<T: PrimitiveVectorElement, TMetric: Metric<T>>(
 /// TODO: For example
 ///
 /// - If the whole batch is less than one page - don't use prefetch
-/// - If one vector is bigger then the prefetch size - don't use prefetch
+/// - If one vector is bigger than the prefetch size - don't use prefetch
 /// - ???
 pub fn is_read_with_prefetch_efficient<O: VectorOffset>(ids: &[O]) -> bool {
     let mut min = usize::MAX;

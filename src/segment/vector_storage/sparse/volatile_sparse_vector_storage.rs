@@ -3,7 +3,6 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use crate::common::bitvec::{BitSlice, BitSliceExt as _, BitVec, bitvec_set_deleted};
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UserData;
@@ -11,9 +10,7 @@ use crate::sparse::common::sparse_vector::SparseVector;
 use crate::sparse::common::types::{DimId, DimWeight};
 
 use crate::segment::common::Flusher;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::VectorRef;
 use crate::segment::types::{Distance, VectorStorageDatatype};
@@ -167,7 +164,7 @@ impl VectorStorageRead for VolatileSparseVectorStorage {
         VectorStorageDatatype::Float32
     }
 
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         false
     }
 
@@ -213,12 +210,7 @@ impl VectorStorageRead for VolatileSparseVectorStorage {
 }
 
 impl VectorStorage for VolatileSparseVectorStorage {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        _hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()> {
         let vector: &SparseVector = vector.try_into()?;
         debug_assert!(vector.is_sorted());
         self.total_vector_count = std::cmp::max(self.total_vector_count, key as usize + 1);

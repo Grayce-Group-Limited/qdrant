@@ -54,18 +54,17 @@ impl<S: UniversalRead> std::fmt::Debug for ReadOnlyChunkedMultiTurboVectorStorag
 
 #[cfg(test)]
 mod tests {
-    use crate::common::counter::hardware_counter::HardwareCounterCell;
+    use crate::common::ambient;
     use crate::common::mmap::AdviceSetting;
     use crate::common::sorted_slice::SortedSlice;
     use crate::common::types::PointOffsetType;
     use crate::common::universal_io::{MmapFile, MmapFs, Populate};
+    use crate::quantization::turboquant::TQBits;
     use tempfile::Builder;
 
     use super::*;
     use crate::segment::common::live_reload::LiveReload;
-    use crate::segment::data_types::vectors::{
-        MultiDenseVectorInternal, VectorElementType, VectorRef,
-    };
+    use crate::segment::data_types::vectors::{MultiDenseVectorInternal, VectorElementType, VectorRef};
     use crate::segment::vector_storage::turbo::multi_turbo::open_appendable_turbo_multi_vector_storage;
     use crate::segment::vector_storage::{VectorStorage, VectorStorageRead};
 
@@ -79,7 +78,7 @@ mod tests {
             .prefix("ro_multi_turbo_appended_deleted")
             .tempdir()
             .unwrap();
-        let hw = HardwareCounterCell::disposable();
+        let _scope = ambient::test_guard();
 
         let multi = |value: VectorElementType| {
             MultiDenseVectorInternal::try_from(vec![vec![value; DIM]]).unwrap()
@@ -89,12 +88,13 @@ mod tests {
             dir.path(),
             DIM,
             Distance::Dot,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             false,
         )
         .unwrap();
         writer
-            .insert_vector(0, VectorRef::from(&multi(1.0)), &hw)
+            .insert_vector(0, VectorRef::from(&multi(1.0)))
             .unwrap();
         writer.flusher()().unwrap();
 
@@ -103,6 +103,7 @@ mod tests {
             dir.path(),
             DIM,
             Distance::Dot,
+            TQBits::Bits4,
             MultiVectorConfig::default(),
             AdviceSetting::Global,
             Populate::No,
@@ -110,7 +111,7 @@ mod tests {
         .unwrap();
 
         writer
-            .insert_vector(1, VectorRef::from(&multi(0.0)), &hw)
+            .insert_vector(1, VectorRef::from(&multi(0.0)))
             .unwrap();
         writer.delete_vector(1).unwrap();
         writer.flusher()().unwrap();
@@ -122,7 +123,6 @@ mod tests {
                 &MmapFs,
                 &SortedSlice::new(&deleted_ids).unwrap(),
                 &SortedSlice::new(&new_ids).unwrap(),
-                &hw,
             )
             .unwrap();
 

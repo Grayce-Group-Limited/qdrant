@@ -1,6 +1,6 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalReadFs};
 
 use super::VectorIndexReadEnum;
 use crate::segment::common::live_reload::LiveReload;
@@ -8,7 +8,17 @@ use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::UniversalReadExt;
 
 impl<S: UniversalReadExt> LiveReload for VectorIndexReadEnum<S> {
-    type Fs = S::Fs;
+    type File = S;
+
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        _fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        // Nothing to stage: the persisted variants are immutable after build,
+        // and the mutable-RAM sparse index ingests through the already-reloaded
+        // vector storage.
+        Ok(Vec::new())
+    }
 
     /// No-op for the persisted variants: read-only vector indexes are immutable —
     /// the HNSW graph and the compressed sparse inverted indexes are built once,
@@ -21,12 +31,11 @@ impl<S: UniversalReadExt> LiveReload for VectorIndexReadEnum<S> {
     /// be folded into its inverted index to stay searchable. Deletions still
     /// need no index surgery — stale postings are filtered at search time via
     /// the deleted bitslices.
-    fn live_reload(
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        _fs: &S::Fs,
+        _fs: &Fs,
         _deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        _hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         match self {
             Self::SparseMutableRam(index) => index.live_reload(new_points),

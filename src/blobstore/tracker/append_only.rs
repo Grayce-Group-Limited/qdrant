@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::mmap::{Advice, AdviceSetting};
 use crate::common::universal_io::{
-    CachedReadFs, IsNotFound, OpenOptions, Populate, ReadPipeline, ReadRange, UniversalAppend,
-    UniversalIoError, UniversalRead, UniversalReadFs, UniversalWriteFileOps, UserData,
+    CachedReadFs, IsNotFound, OpenOptions, Populate, PreloadFuture, ReadPipeline, ReadRange,
+    UniversalAppend, UniversalIoError, UniversalRead, UniversalReadFs, UniversalWriteFs, UserData,
 };
 
 use crate::blobstore::Result;
 use crate::blobstore::blobstore::Flusher;
 use crate::blobstore::error::BlobstoreError;
-use crate::blobstore::tracker::{OptionalPointer, PointOffset, ValuePointer};
+use crate::blobstore::tracker::{OptionalPointer, PointOffset, PointerItem, TrackerRead, ValuePointer};
 
 /// File name of the append-only tracker file
 ///
@@ -38,7 +38,7 @@ const ENTRY_SIZE: u64 = size_of::<OptionalPointer>() as u64;
 /// A write may be torn. If the file length is not a multiple of the entry size, the trailing
 /// partial entry is ignored when reading, and truncated away when opening writable.
 #[derive(Debug)]
-pub(crate) struct AppendOnlyTracker<S> {
+pub struct AppendOnlyTracker<S> {
     /// Path to the tracker file
     path: PathBuf,
     /// Open handle to the tracker file
@@ -69,17 +69,12 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
 
     /// Schedule a prefetch of the tracker file, so a subsequent open is served from the prefetch
     /// pool.
-    pub fn preopen<Fs: CachedReadFs<File = S>>(
-        fs: &Fs,
-        dir: &Path,
-        populate: Populate,
-    ) -> Result<()> {
-        fs.schedule_prefetch(
+    pub fn preopen<Fs: CachedReadFs<File = S>>(fs: &Fs, dir: &Path, populate: Populate) {
+        fs.schedule_open(
             &Self::tracker_file_name(dir),
             Some(Self::open_options(populate, false)),
             None,
-        )?;
-        Ok(())
+        );
     }
 
     /// Open the tracker file handle, mapping a missing file to a service error.
@@ -151,11 +146,15 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
     pub fn pointer_count(&self) -> PointOffset {
         self.persisted_count + self.pending.len() as PointOffset
     }
+}
 
-    /// Get the mapping at the given point offset.
-    ///
-    /// Point offsets that were skipped or that are past the highest set mapping yield `None`.
-    pub fn get<P: AccessPattern>(&self, point_offset: PointOffset) -> Result<Option<ValuePointer>> {
+impl<S: UniversalRead> TrackerRead for AppendOnlyTracker<S> {
+    /// Exact, including pending mappings, see [`Self::pointer_count`].
+    fn max_point_offset(&self) -> Result<PointOffset> {
+        Ok(self.pointer_count())
+    }
+
+    fn get<P: AccessPattern>(&self, point_offset: PointOffset) -> Result<Option<ValuePointer>> {
         if point_offset >= self.pointer_count() {
             return Ok(None);
         }
@@ -170,14 +169,9 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
         Ok(pointer.to_option())
     }
 
-    /// Get the mappings for a contiguous range of point offsets.
-    ///
     /// The persisted part of the range is read with a single read. Point offsets that were
     /// skipped or that are past the highest set mapping yield `None`.
-    ///
-    /// The result holds one entry per requested point offset, so callers should bound the range
-    /// they ask for.
-    pub fn get_range<P: AccessPattern>(
+    fn get_range<P: AccessPattern>(
         &self,
         point_offsets: Range<PointOffset>,
     ) -> Result<Vec<Option<ValuePointer>>> {
@@ -208,14 +202,10 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
         Ok(pointers)
     }
 
-    /// Iterate the mappings for the given point offsets.
-    ///
     /// Issues batched reads against the tracker file through the backend's read pipeline, so
     /// async backends can fetch entries in parallel. Pending mappings and point offsets past the
     /// highest set mapping are yielded directly, without touching the file.
-    ///
-    /// Yields one item per requested point offset, possibly in a different order.
-    pub fn iter<U, I>(&self, point_offsets: I) -> Result<Iter<'_, U, I, S>>
+    fn iter<U, I>(&self, point_offsets: I) -> Result<impl Iterator<Item = Result<(U, PointerItem)>>>
     where
         U: UserData,
         I: Iterator<Item = (U, PointOffset)>,
@@ -226,7 +216,10 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
             pipeline: S::ReadPipeline::new()?,
         })
     }
+}
 
+// Live reload, for read-only instances of the tracker
+impl<S: UniversalRead> AppendOnlyTracker<S> {
     /// Reopen the tracker file and read the number of mappings it holds, *without* making the
     /// new mappings visible to reads.
     ///
@@ -251,7 +244,7 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
             "live reload must only be used on read-only instances",
         );
 
-        self.file.reopen()?;
+        self.file.live_reload()?;
         let len = self.file.len::<u8>()?;
         let new_count = count_from_len(len)?;
 
@@ -277,6 +270,15 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
         );
         self.persisted_count = count;
     }
+
+    pub(crate) fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> Result<PreloadFuture> {
+        Ok(Box::pin(
+            self.file.live_preload(|path| fs.cached_file_info(path))?,
+        ))
+    }
 }
 
 /// A mapping count read from the tracker file that is not visible to reads yet.
@@ -286,7 +288,7 @@ impl<S: UniversalRead> AppendOnlyTracker<S> {
 /// reloaded in between the two.
 #[must_use = "an observed reload only becomes visible once committed"]
 #[derive(Debug, Copy, Clone)]
-pub(crate) struct PendingReload {
+pub struct PendingReload {
     /// Number of mappings the file held at the time of the observation
     count: PointOffset,
 }
@@ -304,7 +306,10 @@ impl<S: UniversalAppend> AppendOnlyTracker<S> {
     /// exists.
     ///
     /// The directory must exist already.
-    pub fn new(fs: &S::Fs, dir: &Path) -> Result<Self> {
+    pub fn new<Fs>(fs: &Fs, dir: &Path) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         let path = Self::tracker_file_name(dir);
         fs.create(&path, 0)?;
         let file = fs.open(
@@ -326,7 +331,10 @@ impl<S: UniversalAppend> AppendOnlyTracker<S> {
     ///
     /// A trailing partial entry due to a torn write is truncated away, so that appends always
     /// start at a whole entry offset.
-    pub fn open_writable(fs: &S::Fs, dir: &Path, populate: Populate) -> Result<Self> {
+    pub fn open_writable<Fs>(fs: &Fs, dir: &Path, populate: Populate) -> Result<Self>
+    where
+        Fs: UniversalWriteFs<AppendFile = S> + UniversalReadFs<File = S>,
+    {
         let path = Self::tracker_file_name(dir);
         let mut file = Self::open_file(fs, &path, populate, true)?;
 
@@ -410,7 +418,7 @@ impl<S: UniversalAppend> AppendOnlyTracker<S> {
             // landed before; adopt them as persisted. Any other length means the file was
             // modified outside this writer.
             Err(UniversalIoError::AppendOffsetConflict { .. }) => {
-                self.file.reopen()?;
+                self.file.live_reload()?;
                 let len = self.file.len::<u8>()?;
                 if len != end {
                     return Err(BlobstoreError::service_error(format!(
@@ -436,8 +444,8 @@ impl<S: UniversalAppend> AppendOnlyTracker<S> {
     }
 }
 
-/// Batched mapping lookup, see [`AppendOnlyTracker::iter`].
-pub(crate) struct Iter<'a, U, I, S>
+/// Batched mapping lookup, see [`TrackerRead::iter`].
+struct Iter<'a, U, I, S>
 where
     U: UserData,
     I: Iterator<Item = (U, PointOffset)>,
@@ -454,7 +462,7 @@ where
     I: Iterator<Item = (U, PointOffset)>,
     S: UniversalRead,
 {
-    type Item = Result<(U, Option<ValuePointer>)>;
+    type Item = Result<(U, PointerItem)>;
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.pipeline.can_schedule()
@@ -464,12 +472,11 @@ where
             // directly, only persisted mappings are read from the file
             if point_offset >= self.tracker.persisted_count {
                 let pending_index = (point_offset - self.tracker.persisted_count) as usize;
-                let pointer = self
-                    .tracker
-                    .pending
-                    .get(pending_index)
-                    .and_then(|entry| entry.to_option());
-                return Some(Ok((user_data, pointer)));
+                let item = match self.tracker.pending.get(pending_index) {
+                    Some(entry) => PointerItem::from(entry.to_option()),
+                    None => PointerItem::OutOfRange,
+                };
+                return Some(Ok((user_data, item)));
             }
 
             let start = u64::from(point_offset) * ENTRY_SIZE;
@@ -496,7 +503,7 @@ where
             unreachable!();
         };
 
-        Some(Ok((user_data, entry.to_option())))
+        Some(Ok((user_data, PointerItem::from(entry.to_option()))))
     }
 }
 
@@ -832,12 +839,12 @@ mod tests {
         assert_eq!(
             collected,
             vec![
-                (0, Some(pointer(0))),
-                (2, Some(pointer(2))),
-                (3, Some(pointer(3))),
-                (4, None),
-                (6, Some(pointer(6))),
-                (9, None),
+                (0, PointerItem::Valid(pointer(0))),
+                (2, PointerItem::Valid(pointer(2))),
+                (3, PointerItem::Valid(pointer(3))),
+                (4, PointerItem::Empty),
+                (6, PointerItem::Valid(pointer(6))),
+                (9, PointerItem::OutOfRange),
             ],
         );
     }
@@ -872,7 +879,6 @@ mod tests {
             vec![Some(pointer(2)), Some(pointer(3)),]
         );
         assert_eq!(tracker.get_range::<Random>(7..9).unwrap(), vec![None, None]);
-        #[allow(clippy::reversed_empty_ranges)]
         let empty = tracker.get_range::<Random>(3..3).unwrap();
         assert!(empty.is_empty());
     }

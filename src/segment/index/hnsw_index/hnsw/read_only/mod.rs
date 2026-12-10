@@ -7,36 +7,28 @@ mod read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::common::universal_io::{CachedReadFs, OkNotFound, Populate, UniversalReadFs};
 use atomic_refcell::AtomicRefCell;
+use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
 use once_cell::sync::OnceCell;
 
 use super::read_view::HNSWIndexReadView;
 use super::telemetry::HNSWSearchesTelemetry;
-use crate::segment::common::BYTES_IN_KB;
+use super::{graph_residency, load_or_derive_config};
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;
 use crate::segment::index::UniversalReadExt;
 use crate::segment::index::field_index::ReadOnlyFieldIndex;
 use crate::segment::index::hnsw_index::config::HnswGraphConfig;
-use crate::segment::index::hnsw_index::graph_layers::GraphLayers;
+use crate::segment::index::hnsw_index::graph::HnswGraph;
 use crate::segment::index::hnsw_index::graph_links::GraphLinksResidency;
 use crate::segment::index::struct_payload_index::StructPayloadIndexReadView;
 use crate::segment::index::struct_payload_index::read_only::ReadOnlyStructPayloadIndex;
 use crate::segment::payload_storage::read_only::ReadOnlyPayloadStorage;
-use crate::segment::types::{HnswConfig, Memory};
-use crate::segment::vector_storage::VectorStorageRead;
+use crate::segment::types::HnswConfig;
 use crate::segment::vector_storage::quantized::quantized_vectors::ReadOnlyQuantizedVectors;
 use crate::segment::vector_storage::read_only::VectorStorageReadEnum;
 
-/// Read-only, generic-over-storage counterpart of [`HNSWIndex`].
-///
-/// The graph itself stays a plain [`GraphLayers`] (it materializes into RAM on
-/// load via [`GraphLayers::load_universal`] over a [`UniversalRead`](common::universal_io::UniversalRead) filesystem),
-/// so only the id tracker, vector storage and quantized vectors are
-/// parameterized by the backing storage `S`.
-///
-/// [`HNSWIndex`]: super::super::HNSWIndex
+/// Read-only, generic-over-storage counterpart of [`super::HNSWIndex`].
 pub struct ReadOnlyHNSWIndex<S: UniversalReadExt> {
     id_tracker: Arc<AtomicRefCell<ReadOnlyIdTrackerEnum<S>>>,
     vector_storage: Arc<AtomicRefCell<VectorStorageReadEnum<S>>>,
@@ -54,14 +46,13 @@ pub struct ReadOnlyHNSWIndex<S: UniversalReadExt> {
     /// the next caller retries.
     ///
     /// [`LoadProfile`]: crate::data_types::load_profile::LoadProfile
-    graph: OnceCell<GraphLayers>,
+    graph: OnceCell<HnswGraph<S>>,
     /// The segment's raw backend, retained for the deferred graph load: the
     /// caching `fs` the eager open reads through only lives for that open.
     fs: S::Fs,
     /// Residency for the (possibly deferred) graph load.
     residency: GraphLinksResidency,
     searches_telemetry: HNSWSearchesTelemetry,
-    is_on_disk: bool,
 }
 
 /// Read-only view over a [`ReadOnlyHNSWIndex`].
@@ -81,53 +72,21 @@ type ReadView<'a, S> = HNSWIndexReadView<
         VectorStorageReadEnum<S>,
         ReadOnlyFieldIndex<S>,
     >,
+    S,
 >;
 
-/// Effective residency of the graph links, and whether the graph counts as
-/// on-disk: the `memory` parameter (falling back to the deprecated `on_disk`
-/// flag), degraded at load time by the node-wide low-memory mode. Mirrors the
-/// writable [`HNSWIndex::open`][1].
-///
-/// A `populate_override` (from a request-specific
-/// [`LoadProfile`](crate::data_types::load_profile::LoadProfile)) demotes the
-/// effective placement (see [`Memory::with_populate_override`]) — the graph
-/// links support every residency over the same files, so even a `pinned` graph
-/// can be demoted to a lazy cold view. `is_on_disk` stays config-derived: it
-/// describes the configuration, not the per-open placement.
-///
-/// [1]: super::super::HNSWIndex::open
-fn graph_residency(
-    hnsw_config: &HnswConfig,
+/// Whether the graph load is deferred to first use.
+fn graph_deferred<S: UniversalRead>(
+    fs: &impl UniversalReadFs<File = S>,
+    path: &Path,
     populate_override: Option<Populate>,
-) -> (GraphLinksResidency, bool) {
-    let memory = hnsw_config.memory_placement().clamp_to_low_memory();
-    let is_on_disk = memory.is_on_disk();
-
-    let residency = match memory.with_populate_override(populate_override) {
-        // Keep the links cold: lazily loaded from disk, cached with usage
-        Memory::Cold => GraphLinksResidency::Cold,
-        // Pre-populate the links into the page cache on load
-        Memory::Cached => GraphLinksResidency::Cached,
-        // Materialize the links on heap, so they are never evicted by cache pressure
-        Memory::Pinned => GraphLinksResidency::Pinned,
-    };
-
-    (residency, is_on_disk)
-}
-
-/// Whether a `populate_override` defers the graph load to first use.
-///
-/// A cold override parks the graph *unloaded*, not merely cold: unlike the
-/// other components, a cold graph load still reads the whole links file on a
-/// remote backend (see [`ReadOnlyHNSWIndex::graph`]), so the demotion the
-/// override asks for is only achievable by not loading. A config-derived cold
-/// placement (no override) keeps the eager load. Mirrors the cold-override
-/// match of `VectorIndexReadEnum::open_sparse`.
-fn graph_deferred(populate_override: Option<Populate>) -> bool {
-    match populate_override {
+    residency: GraphLinksResidency,
+) -> OperationResult<bool> {
+    let cold_override = match populate_override {
         Some(Populate::No | Populate::Auto | Populate::Partial(_)) => true,
         Some(Populate::Blocking | Populate::PreferBackground) | None => false,
-    }
+    };
+    Ok(cold_override && !HnswGraph::<S>::is_batched(fs, path, residency)?)
 }
 
 impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
@@ -141,14 +100,14 @@ impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
         hnsw_config: &HnswConfig,
         populate_override: Option<Populate>,
     ) -> OperationResult<()> {
-        // Graph config; may legitimately be absent (`open` derives defaults).
-        fs.schedule_prefetch(&HnswGraphConfig::get_config_path(path), None, None)
-            .ok_not_found()?;
+        // Graph config
+        fs.schedule_open(&HnswGraphConfig::get_config_path(path), None, None);
 
         // Graph data and links
-        if !graph_deferred(populate_override) {
-            let (residency, _is_on_disk) = graph_residency(hnsw_config, populate_override);
-            GraphLayers::preopen_universal(fs, path, residency)?;
+        let (_memory, residency) =
+            graph_residency(hnsw_config.memory_placement(), populate_override);
+        if !graph_deferred(fs, path, populate_override, residency)? {
+            HnswGraph::preopen_universal(fs, path, residency)?;
         }
 
         Ok(())
@@ -182,41 +141,15 @@ impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
         // boxed trait object, which must outlive the index.
         S: 'static,
     {
-        let config_path = HnswGraphConfig::get_config_path(path);
-        let config = match HnswGraphConfig::load_universal(fs, &config_path)? {
-            Some(config) => config,
-            None => {
-                let vector_storage = vector_storage.borrow();
-                let available_vectors = vector_storage.available_vector_count();
-                let full_scan_threshold = vector_storage
-                    .size_of_available_vectors_in_bytes()
-                    .checked_div(available_vectors)
-                    .and_then(|avg_vector_size| {
-                        hnsw_config
-                            .full_scan_threshold
-                            .saturating_mul(BYTES_IN_KB)
-                            .checked_div(avg_vector_size)
-                    })
-                    .unwrap_or(1);
+        let config = load_or_derive_config(fs, path, &hnsw_config, &vector_storage)?;
 
-                HnswGraphConfig::new(
-                    hnsw_config.m,
-                    hnsw_config.ef_construct,
-                    full_scan_threshold,
-                    hnsw_config.max_indexing_threads,
-                    hnsw_config.payload_m,
-                    available_vectors,
-                )
-            }
-        };
+        let (_memory, residency) =
+            graph_residency(hnsw_config.memory_placement(), populate_override);
 
-        // Note that non-borrowable backends materialize the links into heap
-        // RAM whatever the residency.
-        let (residency, is_on_disk) = graph_residency(&hnsw_config, populate_override);
-        let graph = if graph_deferred(populate_override) {
-            OnceCell::new()
-        } else {
-            OnceCell::with_value(GraphLayers::load_universal(fs, path, residency)?)
+        let graph = match vector_storage.borrow().hnsw_graph() {
+            Some(graph) => OnceCell::with_value(graph),
+            None if graph_deferred(fs, path, populate_override, residency)? => OnceCell::new(),
+            None => OnceCell::with_value(HnswGraph::open_universal(fs, path, residency)?),
         };
 
         Ok(Self {
@@ -230,33 +163,38 @@ impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
             fs: raw_fs.clone(),
             residency,
             searches_telemetry: HNSWSearchesTelemetry::new(),
-            is_on_disk,
         })
     }
 
     /// The graph, loading it on the first call when the open deferred it.
     ///
-    /// The deferral exists because a cold placement is not enough on a remote
-    /// backend: even a cold graph load must mirror the whole links file
-    /// (`GraphLinksView` requires one contiguous slice), so the only way not
-    /// to fetch it is not to load it. The profile predicted this vector would
-    /// never be scored; when a request scores it anyway, it pays the load
-    /// here — through the raw backend, without the open's prefetch pool.
+    /// The deferral exists because a cold placement is not enough for an
+    /// in-RAM [`HnswGraph`] on a remote backend: its load must
+    /// mirror the whole links file (`GraphLinksView` requires one contiguous
+    /// slice), so the only way not to fetch it is not to load it. The profile
+    /// predicted this vector would never be scored; when a request scores it
+    /// anyway, it pays the load here — through the raw backend, without the
+    /// open's prefetch pool.
     ///
     /// The load runs inside the cell's lock: a search burst on a deferred
     /// vector performs one load while the other callers block on it, rather
     /// than each fetching the whole graph. A failed load is not cached —
     /// the next caller retries.
-    fn graph(&self) -> OperationResult<&GraphLayers>
+    fn graph(&self) -> OperationResult<&HnswGraph<S>>
     where
         S: 'static,
     {
         self.graph
-            .get_or_try_init(|| GraphLayers::load_universal(&self.fs, &self.path, self.residency))
+            .get_or_try_init(|| HnswGraph::open_universal(&self.fs, &self.path, self.residency))
     }
 
-    pub fn is_on_disk(&self) -> bool {
-        self.is_on_disk
+    /// Residency of the loaded graph, which may be borrowed from a
+    /// graph-inline vector storage; a deferred graph will load cold.
+    pub fn is_cold(&self) -> bool {
+        match self.graph.get() {
+            Some(graph) => graph.is_cold(),
+            None => self.residency == GraphLinksResidency::Cold,
+        }
     }
 
     /// Read underlying graph data from disk into the disk cache.
@@ -303,5 +241,92 @@ impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
             };
             f(read_view)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use GraphLinksFormat::{Compressed, CompressedWithVectors, Plain};
+    use GraphLinksResidency::{Cached, Cold, Pinned};
+    use crate::common::universal_io::{MmapFs, UniversalKind as Kind};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use tempfile::Builder;
+
+    use super::*;
+    use crate::segment::index::hnsw_index::graph_links::GraphLinksFormat;
+    use crate::segment::index::hnsw_index::tests::create_graph_layer_builder_fixture;
+    use crate::segment::types::Distance;
+
+    #[test]
+    fn test_open_matrix() {
+        let mut rng = StdRng::seed_from_u64(42);
+
+        for format in [
+            GraphLinksFormat::Plain,
+            GraphLinksFormat::Compressed,
+            GraphLinksFormat::CompressedWithVectors,
+        ] {
+            let dir = Builder::new().prefix("graph_dir").tempdir().unwrap();
+            let (vector_holder, graph_layers_builder) = create_graph_layer_builder_fixture(
+                100,
+                8,
+                8,
+                false,
+                format.is_with_vectors(),
+                Distance::Cosine,
+                &mut rng,
+            );
+            let graph_links_vectors = vector_holder.graph_links_vectors();
+            graph_layers_builder
+                .into_graph_layers(
+                    dir.path(),
+                    format.with_param_for_tests(graph_links_vectors.as_ref()),
+                    true,
+                )
+                .unwrap();
+
+            test_open_matrix_impl(&MmapFs, dir.path(), format);
+            #[cfg(target_os = "linux")]
+            test_open_matrix_impl(&crate::common::universal_io::IoUringFs, dir.path(), format);
+        }
+    }
+
+    fn test_open_matrix_impl<Fs>(fs: &Fs, dir: &Path, format: GraphLinksFormat)
+    where
+        Fs: UniversalReadFs,
+        Fs::File: 'static,
+    {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        enum ExpectedResult {
+            Batched,
+            Mmap,
+            Vec,
+        }
+        use ExpectedResult::{Batched, Mmap, Vec};
+
+        #[rustfmt::skip]
+        let row = match (Fs::File::kind(), format) {
+            //                                         Cold     Cached   Pinned
+            (Kind::Mmap,    Plain)                 => [Mmap,    Mmap,    Vec],
+            (Kind::Mmap,    Compressed)            => [Mmap,    Mmap,    Vec],
+            (Kind::Mmap,    CompressedWithVectors) => [Mmap,    Mmap,    Vec],
+
+            (Kind::IoUring, Plain)                 => [Vec,     Vec,     Vec],
+            (Kind::IoUring, Compressed)            => [Batched, Batched, Vec],
+            (Kind::IoUring, CompressedWithVectors) => [Batched, Batched, Vec],
+
+            _ => unreachable!(),
+        };
+
+        for (residency, expected) in [Cold, Cached, Pinned].into_iter().zip(row) {
+            let graph = HnswGraph::open_universal(fs, dir, residency).unwrap();
+            let actual = match &graph {
+                HnswGraph::Direct(direct) if direct.links_heap_size_bytes() > 0 => Vec,
+                HnswGraph::Direct(_) => Mmap,
+                HnswGraph::Batched(_) => Batched,
+            };
+            assert_eq!(actual, expected, "{format:?} {residency:?}");
+        }
     }
 }

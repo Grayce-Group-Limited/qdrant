@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
-use crate::blobstore::config::{DEFAULT_REGION_SIZE_BLOCKS, GridstoreConfig, StorageConfig};
+use crate::blobstore::config::{CreateOptions, DEFAULT_REGION_SIZE_BLOCKS, StorageConfig};
 use crate::blobstore::error::BlobstoreError;
 use crate::blobstore::{Blob, Blobstore};
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient;
+use crate::common::ambient::hw::HwMetric;
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFs, Populate};
 
@@ -13,13 +15,12 @@ use super::in_memory::InMemoryMapIndex;
 use crate::segment::common::Flusher;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 
-/// Default options for Gridstore storage
-const fn default_gridstore_options(block_size: usize) -> StorageConfig {
-    StorageConfig::Mutable(GridstoreConfig {
+/// Default options for the backing storage
+fn storage_options(block_size: usize) -> StorageConfig {
+    crate::segment::common::blobstore_config::storage_config(CreateOptions {
         page_size_bytes: block_size * DEFAULT_REGION_SIZE_BLOCKS * 32, // 4 to 8 MiB = block_size * region_blocks * regions,
         // Size dependent on map value type
         block_size_bytes: block_size,
-        region_size_blocks: DEFAULT_REGION_SIZE_BLOCKS,
         compression: crate::blobstore::config::Compression::None,
     })
 }
@@ -43,7 +44,7 @@ where
         prefix_index: bool,
     ) -> OperationResult<Option<Self>> {
         let store = if create_if_missing {
-            let options = default_gridstore_options(N::gridstore_block_size());
+            let options = storage_options(N::gridstore_block_size());
             Blobstore::open_or_create(MmapFs, path, options, Populate::Blocking).map_err(|err| {
                 OperationError::service_error(format!(
                     "failed to open mutable map index on gridstore: {err}"
@@ -63,18 +64,20 @@ where
         // Load in-memory index from Gridstore
         let mut in_memory_index = InMemoryMapIndex::<N>::empty(prefix_index);
 
-        let hw_counter = HardwareCounterCell::disposable();
-        let hw_counter_ref = hw_counter.ref_payload_index_io_write_counter();
+        let _scope = ambient::unmeasured_guard(reason("Internal operation"));
         store
             .iter::<_, BlobstoreError>(
                 |idx, values: Vec<_>| {
                     in_memory_index.add_many_to_map(idx, values);
                     Ok(true)
                 },
-                hw_counter_ref,
+                HwMetric::PayloadIndexIoWrite,
             )
-            // unwrap safety: never returns an error
-            .unwrap();
+            .map_err(|err| {
+                OperationError::service_error(format!(
+                    "Failed to load mutable map index from gridstore: {err}"
+                ))
+            })?;
 
         Ok(Some(Self {
             in_memory_index,
@@ -86,7 +89,6 @@ where
         &mut self,
         idx: PointOffsetType,
         values: Vec<Q>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()>
     where
         Q: Into<<N as MapIndexKey>::Owned> + Clone,
@@ -95,11 +97,9 @@ where
             return Ok(());
         }
 
-        let hw_counter_ref = hw_counter.ref_payload_index_io_write_counter();
-
         let values = values.into_iter().map(Into::into).collect::<Vec<_>>();
         self.storage
-            .put_value(idx, &values, hw_counter_ref)
+            .put_value(idx, &values, HwMetric::PayloadIndexIoWrite)
             .map_err(|err| {
                 OperationError::service_error(format!(
                     "failed to put value in mutable map index gridstore: {err}"

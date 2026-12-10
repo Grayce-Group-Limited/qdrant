@@ -1,6 +1,3 @@
-// Modified from published qdrant-edge 0.8.0 to add consuming terminal finish.
-// See provenance/README.md.
-
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::path::Path;
@@ -8,10 +5,10 @@ use std::result;
 use std::thread::JoinHandle;
 
 use crate::common::fs::{atomic_save_json, read_json};
-use crate::wal::{Wal, WalOptions};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use crate::wal::{Wal, WalOptions};
 
 /// Write-Ahead-Log wrapper with built-in type parsing.
 /// Stores sequences of records of type `R` in binary files.
@@ -41,7 +38,6 @@ pub struct WalRawRecord<R> {
 
 impl<R: DeserializeOwned + Serialize> WalRawRecord<R> {
     pub fn new(record: &R) -> Result<Self> {
-        // ToDo: Replace back to faster rmp, once this https://github.com/serde-rs/serde/issues/2055 solved
         let record = serde_cbor::to_vec(record).map_err(|err| {
             WalError::WriteWalError(format!(
                 "Can't serialize entry, probably corrupted WAL or version mismatch: {err:?}"
@@ -64,16 +60,11 @@ impl<R: DeserializeOwned + Serialize> WalRawRecord<R> {
     where
         R: DeserializeOwned,
     {
-        let record: R = serde_cbor::from_slice(record)
-            .or_else(|cbor_err| match rmp_serde::from_slice(record) {
-                Ok(record) => Ok(record),
-                Err(_err) => Err(cbor_err), // ignore fallback error
-            })
-            .map_err(|err| {
-                WalError::ReadWalError(format!(
-                    "Can't deserialize entry, probably corrupted WAL or version mismatch: {err:?}"
-                ))
-            })?;
+        let record: R = serde_cbor::from_slice(record).map_err(|err| {
+            WalError::ReadWalError(format!(
+                "Can't deserialize entry, probably corrupted WAL or version mismatch: {err:?}"
+            ))
+        })?;
         Ok(record)
     }
 }
@@ -258,10 +249,6 @@ impl<R: DeserializeOwned + Serialize> SerdeWal<R> {
         })?;
 
         Ok(())
-    }
-
-    pub(crate) fn finish(&mut self) -> crate::wal::FinishReport {
-        self.wal.finish()
     }
 
     pub fn flush(&mut self) -> Result<()> {

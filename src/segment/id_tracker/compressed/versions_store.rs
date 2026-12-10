@@ -1,5 +1,5 @@
-use crate::common::types::PointOffsetType;
 use ahash::AHashMap;
+use crate::common::types::PointOffsetType;
 
 use crate::segment::types::SeqNumberType;
 
@@ -13,7 +13,7 @@ use crate::segment::types::SeqNumberType;
 /// * [] operator
 /// * len
 /// * push
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CompressedVersions {
     lower_bytes: Vec<u32>,
     upper_bytes: AHashMap<u32, u32>,

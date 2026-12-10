@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use atomicwrites::Error as AtomicIoError;
 use crate::blobstore::error::BlobstoreError;
 use crate::common::bitpacking_ordered::DecompressionError;
 use crate::common::mmap::Error as MmapError;
 use crate::common::universal_io::{IsNotFound, UniversalIoError};
-use atomicwrites::Error as AtomicIoError;
 use rayon::ThreadPoolBuildError;
 use thiserror::Error;
 
@@ -33,6 +33,11 @@ pub enum OperationError {
     /// crash-looping recovery.
     #[error("{description}")]
     MalformedVectorBlob { description: String },
+    /// A stored-encoding payload blob that does not parse. User error for the same reason
+    /// as [`Self::MalformedVectorBlob`]: it arrives from a peer and is parsed on apply, so
+    /// a bad one has to be skipped on replay instead of crash-looping recovery.
+    #[error("{description}")]
+    MalformedPayloadBlob { description: String },
     #[error("Not existing vector name error: {received_name}")]
     VectorNameNotExists { received_name: VectorNameBuf },
     #[error("No point with id {missed_point_id}")]
@@ -167,6 +172,7 @@ impl IsNotFound for OperationError {
             Self::FileNotFound { .. } => true,
             Self::WrongVectorDimension { .. }
             | Self::MalformedVectorBlob { .. }
+            | Self::MalformedPayloadBlob { .. }
             | Self::VectorNameNotExists { .. }
             | Self::PointIdError { .. }
             | Self::TypeError { .. }
@@ -229,6 +235,9 @@ impl From<UniversalIoError> for OperationError {
             UniversalIoError::Mmap(err) => Self::from(err),
 
             UniversalIoError::NotFound { path } => Self::FileNotFound { path },
+            UniversalIoError::UnchangedOpen { .. } => Self::Cancelled {
+                description: err.to_string(),
+            },
 
             UniversalIoError::Bincode(_)
             | UniversalIoError::BytemuckCast(_)
@@ -239,7 +248,10 @@ impl From<UniversalIoError> for OperationError {
             | UniversalIoError::Uninitialized { .. }
             | UniversalIoError::QueueIsFull
             | UniversalIoError::AppendOffsetConflict { .. }
-            | UniversalIoError::S3(_)
+            | UniversalIoError::AppendRewriteRequired { .. }
+            | UniversalIoError::AppendEntityTooSmall { .. }
+            | UniversalIoError::AppendEtagMismatch { .. }
+            | UniversalIoError::S3 { .. }
             | UniversalIoError::S3Config { .. }
             | UniversalIoError::TaskPanicked(_) => Self::service_error(err.to_string()),
         }
@@ -361,16 +373,22 @@ impl From<BlobstoreError> for OperationError {
                 | UniversalIoError::OutOfBounds { .. }
                 | UniversalIoError::InvalidFileIndex { .. }
                 | UniversalIoError::Uninitialized { .. }
+                | UniversalIoError::UnchangedOpen { .. }
                 | UniversalIoError::QueueIsFull
                 | UniversalIoError::AppendOffsetConflict { .. }
-                | UniversalIoError::S3(_)
+                | UniversalIoError::AppendRewriteRequired { .. }
+                | UniversalIoError::AppendEntityTooSmall { .. }
+                | UniversalIoError::AppendEtagMismatch { .. }
+                | UniversalIoError::S3 { .. }
                 | UniversalIoError::S3Config { .. }
                 | UniversalIoError::TaskPanicked(_)) => {
                     Self::service_error(format!("Gridstore IO error: {err}"))
                 }
             },
-            BlobstoreError::PageNotFound { .. } => Self::service_error(err.to_string()),
-            BlobstoreError::ValueNotFound { .. } => Self::service_error(err.to_string()),
+            BlobstoreError::PageNotFound { .. }
+            | BlobstoreError::PageRangeNotFound { .. }
+            | BlobstoreError::ValueNotFound { .. }
+            | BlobstoreError::DecodeError { .. } => Self::service_error(err.to_string()),
         }
     }
 }

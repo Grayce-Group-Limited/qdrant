@@ -9,7 +9,8 @@ use crate::shard::retrieve::record_internal::RecordInternal;
 
 use crate::edge::read_view::{EdgeShardRead, ReadViewProvider};
 use crate::edge::requests::{
-    CountRequest, FacetRequest, QueryRequest, RetrieveRequest, ScrollRequest, SearchRequest,
+    CountRequest, FacetRequest, QueryBatchRequest, QueryRequest, RetrieveRequest, ScrollRequest,
+    SearchRequest,
 };
 use crate::edge::{EdgeConfig, EdgeShard, ShardInfo};
 
@@ -50,6 +51,15 @@ impl EdgeShard {
 
     pub fn query(&self, request: QueryRequest) -> OperationResult<Vec<ScoredPoint>> {
         EdgeShardRead::query(self, request)
+    }
+
+    /// Execute several [`QueryRequest`]s as one planned batch — see
+    /// [`EdgeShardRead::query_batch`].
+    pub fn query_batch(
+        &self,
+        request: QueryBatchRequest,
+    ) -> OperationResult<Vec<Vec<ScoredPoint>>> {
+        EdgeShardRead::query_batch(self, request)
     }
 
     pub fn scroll(

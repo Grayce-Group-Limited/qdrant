@@ -2,13 +2,12 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use blink_alloc::Blink;
 use crate::common::storage_version::StorageVersion;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
     UioResult, UniversalIoError, UniversalRead, UniversalReadFs, UniversalWrite, UserData,
 };
-use blink_alloc::Blink;
 
 use super::posting_list_common::PostingListIter;
 use crate::sparse::common::sparse_vector::RemappedSparseVector;
@@ -50,7 +49,9 @@ pub trait InvertedIndex: Sized + Debug + 'static {
 
     type Version: StorageVersion;
 
-    fn is_on_disk(&self) -> bool;
+    /// Whether the index was opened cold: left on disk and paged in on demand, so
+    /// reads may hit the disk. False for heap data and for mmaps populated on open.
+    fn is_cold(&self) -> bool;
 
     /// Open existing index based on path.
     fn open_ro<Fs: UniversalReadFs>(fs: &Fs, path: &Path) -> UioResult<Self>
@@ -83,7 +84,6 @@ pub trait InvertedIndex: Sized + Debug + 'static {
         &'a self,
         ids: impl Iterator<Item = (U, DimOffset)>,
         arena: &'a Blink,
-        hw_counter: &'a HardwareCounterCell,
         callback: impl FnMut(U, Self::Iter<'a>) -> UioResult<()>,
     ) -> UioResult<()>;
 
@@ -99,7 +99,6 @@ pub trait InvertedIndex: Sized + Debug + 'static {
     fn posting_list_len_batch<U: UserData>(
         &self,
         ids: impl Iterator<Item = (U, DimOffset)>,
-        hw_counter: &HardwareCounterCell,
         callback: impl FnMut(U, usize) -> UioResult<()>,
     ) -> UioResult<()>;
 

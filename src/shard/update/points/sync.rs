@@ -1,14 +1,14 @@
 //! Point syncs: replace a point range with the given set, plain and raw.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicBool;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use ahash::{AHashMap, AHashSet};
 use crate::common::types::DeferredBehavior;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::segment::entry::ReadSegmentEntry;
 use crate::segment::types::{PointIdType, SeqNumberType, WithPayload, WithVector};
-use ahash::{AHashMap, AHashSet};
 
 use super::delete_points;
 use super::upsert::{PointToUpsert, upsert_points_impl};
@@ -31,9 +31,16 @@ pub fn sync_points(
     from_id: Option<PointIdType>,
     to_id: Option<PointIdType>,
     points: &[PointStructPersisted],
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<(usize, usize, usize)> {
-    sync_points_impl(segments, op_num, from_id, to_id, points, hw_counter)
+    sync_points_impl(
+        segments,
+        op_num,
+        from_id,
+        to_id,
+        points,
+        max_segment_size_bytes,
+    )
 }
 
 /// Same as [`sync_points`], but for points carrying raw vector bytes verbatim.
@@ -43,9 +50,17 @@ pub fn sync_points_raw(
     from_id: Option<PointIdType>,
     to_id: Option<PointIdType>,
     points: &[PointStructRawPersisted],
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<(usize, usize, usize)> {
-    sync_points_impl(segments, op_num, from_id, to_id, points, hw_counter)
+    super::upsert::ensure_payloads_decoded(points)?;
+    sync_points_impl(
+        segments,
+        op_num,
+        from_id,
+        to_id,
+        points,
+        max_segment_size_bytes,
+    )
 }
 
 /// A point struct that can be compared against its stored counterpart, to
@@ -59,7 +74,6 @@ trait PointToSync: PointToUpsert {
     fn retrieve_stored(
         segment: &dyn ReadSegmentEntry,
         ids: &[PointIdType],
-        hw_counter: &HardwareCounterCell,
         is_stopped: &AtomicBool,
     ) -> OperationResult<AHashMap<PointIdType, Self::StoredRecord>>;
 
@@ -83,7 +97,7 @@ fn sync_points_impl<P>(
     from_id: Option<PointIdType>,
     to_id: Option<PointIdType>,
     points: &[P],
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<(usize, usize, usize)>
 where
     P: PointToSync,
@@ -97,7 +111,7 @@ where
         .collect();
     // 2. Remove points, which are not present in the sync operation
     let points_to_remove: Vec<_> = stored_point_ids.difference(&sync_points).copied().collect();
-    let deleted = delete_points(segments, op_num, points_to_remove.as_slice(), hw_counter)?;
+    let deleted = delete_points(segments, op_num, points_to_remove.as_slice())?;
     // 3. Retrieve overlapping points, detect which one of them are changed
     let existing_point_ids: Vec<_> = stored_point_ids
         .intersection(&sync_points)
@@ -113,7 +127,7 @@ where
         DeferredBehavior::WithDeferred,
         |ids, segment| {
             // Since we retrieve points, which we already know exist, we expect all of them to be found
-            let stored_records = P::retrieve_stored(&**segment, ids, hw_counter, &is_stopped)?;
+            let stored_records = P::retrieve_stored(&**segment, ids, &is_stopped)?;
             let mut updated = 0;
 
             for (id, stored_record) in stored_records {
@@ -137,7 +151,8 @@ where
     });
 
     // 5. Upsert points which differ from the stored ones
-    let num_replaced = upsert_points_impl(segments, op_num, points_to_update, hw_counter)?;
+    let num_replaced =
+        upsert_points_impl(segments, op_num, points_to_update, max_segment_size_bytes)?;
     debug_assert!(
         num_replaced <= num_updated,
         "number of replaced points cannot be greater than points to update ({num_replaced} <= {num_updated})",
@@ -152,14 +167,12 @@ impl PointToSync for PointStructPersisted {
     fn retrieve_stored(
         segment: &dyn ReadSegmentEntry,
         ids: &[PointIdType],
-        hw_counter: &HardwareCounterCell,
         is_stopped: &AtomicBool,
     ) -> OperationResult<AHashMap<PointIdType, SegmentRecord>> {
         segment.retrieve(
             ids,
             &WithPayload::from(true),
             &WithVector::Bool(true),
-            hw_counter,
             is_stopped,
             DeferredBehavior::WithDeferred,
         )
@@ -176,14 +189,11 @@ impl PointToSync for PointStructRawPersisted {
     fn retrieve_stored(
         segment: &dyn ReadSegmentEntry,
         ids: &[PointIdType],
-        hw_counter: &HardwareCounterCell,
         is_stopped: &AtomicBool,
     ) -> OperationResult<AHashMap<PointIdType, SegmentRecordRaw>> {
         segment.retrieve_raw(
             ids,
-            &WithPayload::from(true),
             &WithVector::Bool(true),
-            hw_counter,
             is_stopped,
             DeferredBehavior::WithDeferred,
         )

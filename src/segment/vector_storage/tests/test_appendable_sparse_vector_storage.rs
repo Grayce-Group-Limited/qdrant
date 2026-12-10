@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::common::ambient;
 use crate::common::generic_consts::Random;
 use crate::common::types::PointOffsetType;
-use crate::sparse::common::sparse_vector::SparseVector;
 use itertools::Itertools;
+use crate::sparse::common::sparse_vector::SparseVector;
 use tempfile::Builder;
 
 use crate::segment::data_types::vectors::QueryVector;
@@ -15,9 +15,7 @@ use crate::segment::segment_constructor::batched_reader::merge_from_single_sourc
 use crate::segment::vector_storage::query::RecoQuery;
 use crate::segment::vector_storage::sparse::mmap_sparse_vector_storage::MmapSparseVectorStorage;
 use crate::segment::vector_storage::sparse::volatile_sparse_vector_storage::new_volatile_sparse_vector_storage;
-use crate::segment::vector_storage::{
-    DEFAULT_STOPPED, VectorStorage, VectorStorageEnum, VectorStorageRead,
-};
+use crate::segment::vector_storage::{DEFAULT_STOPPED, VectorStorage, VectorStorageEnum, VectorStorageRead};
 
 fn do_test_delete_points(storage: &mut VectorStorageEnum) {
     let points: Vec<SparseVector> = vec![
@@ -34,12 +32,12 @@ fn do_test_delete_points(storage: &mut VectorStorageEnum) {
     let delete_mask = [false, false, true, true, false];
     let id_tracker = create_id_tracker_fixture(points.len());
 
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     // Insert all points
     for (i, vec) in points.iter().enumerate() {
         storage
-            .insert_vector(i as PointOffsetType, vec.into(), &hw_counter)
+            .insert_vector(i as PointOffsetType, vec.into())
             .unwrap();
     }
 
@@ -126,7 +124,7 @@ fn do_test_update_from_delete_points(storage: &mut VectorStorageEnum) {
     .map(|opt| opt.map(|v| v.try_into().unwrap()))
     .collect();
 
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     let id_tracker = create_id_tracker_fixture(points.len());
     {
@@ -135,7 +133,7 @@ fn do_test_update_from_delete_points(storage: &mut VectorStorageEnum) {
         points.iter().enumerate().for_each(|(i, opt_vec)| {
             if let Some(vec) = opt_vec {
                 storage2
-                    .insert_vector(i as PointOffsetType, vec.into(), &hw_counter)
+                    .insert_vector(i as PointOffsetType, vec.into())
                     .unwrap();
             } else {
                 storage2.delete_vector(i as PointOffsetType).unwrap();
@@ -211,11 +209,11 @@ fn do_test_persistence(open: impl Fn(&Path) -> VectorStorageEnum) {
     .map(|v| v.try_into().unwrap())
     .collect::<Vec<SparseVector>>();
 
-    let hw_counter = HardwareCounterCell::new();
+    let _scope = ambient::test_guard();
 
     points.iter().enumerate().for_each(|(i, vec)| {
         storage
-            .insert_vector(i as PointOffsetType, vec.into(), &hw_counter)
+            .insert_vector(i as PointOffsetType, vec.into())
             .unwrap();
     });
 

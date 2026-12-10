@@ -3,13 +3,13 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::path::Path;
 
+use futures::FutureExt as _;
+
 use super::{Item, ReadPipeline, UniversalReadFs, UserData};
 use crate::common::ext::aligned_vec::ACow;
 use crate::common::generic_consts::{AccessPattern, Sequential};
 use crate::common::universal_io::cached_fs::FileInfo;
-use crate::common::universal_io::{
-    ReadBytesItem, ReadRange, UioResult, UniversalIoError, UniversalKind,
-};
+use crate::common::universal_io::{ReadBytesItem, ReadRange, UioResult, UniversalIoError, UniversalKind};
 
 /// Per-file handle for universal read access.
 ///
@@ -19,7 +19,7 @@ use crate::common::universal_io::{
 /// [`UniversalReadFs::open`](super::UniversalReadFs::open).
 ///
 /// This trait deliberately does *not* extend
-/// [`UniversalReadFileOps`](super::UniversalReadFileOps): a file handle is
+/// [`UniversalReadFs`](super::UniversalReadFs): a file handle is
 /// not a filesystem, and not every filesystem-level backend produces
 /// `UniversalRead` handles (e.g. a metadata-only listing service). The
 /// link to the producing filesystem is exposed via the [`Self::Fs`]
@@ -60,9 +60,9 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
     /// underlying file larger, so reopening can account for this growth.
     ///
     /// This may be a no-op in some implementations.
-    fn reopen(&mut self) -> UioResult<()>;
+    fn live_reload(&mut self) -> UioResult<()>;
 
-    /// Stage the work that the next [`reopen`](Self::reopen) must do, reading
+    /// Stage the work that the next [`live_reload`](Self::reopen) must do, reading
     /// the file's current length via `get_file_info` — typically backed by a
     /// [`CachedReadFs`] listing snapshot. The implementation resolves its own
     /// path, so there is nothing to mispair.
@@ -74,17 +74,24 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
     /// readers of an already-live mirror — no length change, no cache
     /// invalidation.
     ///
+    /// The returned future resolves once the staged fetch is complete, to
+    /// the fetch's error if it failed. A failed fetch is not retried by
+    /// [`live_reload`](Self::live_reload): it fails the same way, so a caller
+    /// that sees the error skips that reload, and the next `live_preload`
+    /// stages the fetch again.
+    ///
     /// Defaults to a no-op: local backends' `reopen` is a stat plus a remap,
     /// so there is nothing worth pre-staging. Only [`DiskCache`] overrides it.
     ///
     /// [`CachedReadFs`]: crate::universal_io::CachedReadFs
     /// [`DiskCache`]: crate::universal_io::DiskCache
-    fn schedule_reopen<F: FnOnce(&Path) -> Option<FileInfo>>(
-        &mut self,
+    fn live_preload<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
         get_file_info: F,
-    ) -> UioResult<()> {
+    ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
         let _ = get_file_info;
-        Ok(())
+
+        Ok(async { Ok(()) }.boxed())
     }
 
     /// Prefer [`read_batch`] if you need high performance.
@@ -99,7 +106,7 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
             access_pattern,
             align_of::<T>(),
         )?;
-        Ok(bytes.try_cast_bytemuck().unwrap())
+        Ok(bytes.try_cast_bytemuck()?)
     }
 
     fn read_bytes<P: AccessPattern>(
@@ -215,6 +222,10 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
     /// Whether the backend chooses to populate when using `Populate::Auto`
     fn populate_auto() -> bool;
 
+    /// Hint that these byte ranges are about to be read, so the backend may
+    /// fetch them concurrently.
+    fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>);
+
     /// Ask to evict related data from RAM cache, if applicable for this implementation.
     ///
     /// For example in MMAP-based files we do `madvise` with `MADV_PAGEOUT`.
@@ -224,3 +235,6 @@ pub trait UniversalRead: Sized + Debug + Send + Sync {
 
     // When adding provided methods, don't forget to update impls in crate::universal_io::wrappers::*.
 }
+
+#[cfg(test)]
+mod alignment_tests;

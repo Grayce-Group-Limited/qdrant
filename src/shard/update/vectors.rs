@@ -1,10 +1,11 @@
 //! Named-vector operations: update and delete vectors of existing points.
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use std::num::NonZeroUsize;
+
+use ahash::AHashMap;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::types::{Filter, PointIdType, SeqNumberType, VectorNameBuf};
-use ahash::AHashMap;
 
 use super::helpers::{check_unprocessed_points, points_by_filter, select_excluded_by_filter_ids};
 use crate::shard::operations::vector_ops::{PointVectorsPersisted, UpdateVectorsOp};
@@ -17,7 +18,7 @@ pub fn update_vectors_conditional(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
     points: UpdateVectorsOp,
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize> {
     let UpdateVectorsOp {
         mut points,
@@ -25,16 +26,15 @@ pub fn update_vectors_conditional(
     } = points;
 
     let Some(filter_condition) = update_filter else {
-        return update_vectors(segments, op_num, points, hw_counter);
+        return update_vectors(segments, op_num, points, max_segment_size_bytes);
     };
 
     let point_ids: Vec<_> = points.iter().map(|point| point.id).collect();
 
-    let points_to_exclude =
-        select_excluded_by_filter_ids(segments, point_ids, filter_condition, hw_counter)?;
+    let points_to_exclude = select_excluded_by_filter_ids(segments, point_ids, filter_condition)?;
 
     points.retain(|p| !points_to_exclude.contains(&p.id));
-    update_vectors(segments, op_num, points, hw_counter)
+    update_vectors(segments, op_num, points, max_segment_size_bytes)
 }
 
 /// Update the specified named vectors of a point, keeping unspecified vectors intact.
@@ -42,7 +42,7 @@ fn update_vectors(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
     points: Vec<PointVectorsPersisted>,
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize> {
     // Build a map of vectors to update per point, merge updates on same point ID
     let mut points_map: AHashMap<PointIdType, NamedVectors> = AHashMap::new();
@@ -63,14 +63,14 @@ fn update_vectors(
             batch,
             |id, write_segment| {
                 let vectors = points_map[&id].clone();
-                write_segment.update_vectors(op_num, id, vectors, hw_counter)
+                write_segment.update_vectors(op_num, id, vectors)
             },
             |id, _raw_vectors, updated_vectors, _| {
                 for (vector_name, vector_ref) in points_map[&id].iter() {
                     updated_vectors.insert_ref(vector_name, vector_ref);
                 }
             },
-            hw_counter,
+            max_segment_size_bytes,
         )?;
         check_unprocessed_points(batch, &updated_points)?;
         total_updated_points += updated_points.len();
@@ -91,7 +91,7 @@ pub fn delete_vectors(
     op_num: SeqNumberType,
     points: &[PointIdType],
     vector_names: &[VectorNameBuf],
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize> {
     let mut total_deleted_points = 0;
 
@@ -109,7 +109,7 @@ pub fn delete_vectors(
             |_, raw_vectors, _, _| {
                 raw_vectors.retain(|(name, _)| !vector_names.contains(name));
             },
-            hw_counter,
+            max_segment_size_bytes,
         )?;
         check_unprocessed_points(batch, &modified_points)?;
         total_deleted_points += modified_points.len();
@@ -130,11 +130,16 @@ pub fn delete_vectors_by_filter(
     op_num: SeqNumberType,
     filter: &Filter,
     vector_names: &[VectorNameBuf],
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize> {
-    let affected_points = points_by_filter(segments, filter, hw_counter)?;
-    let vectors_deleted =
-        delete_vectors(segments, op_num, &affected_points, vector_names, hw_counter)?;
+    let affected_points = points_by_filter(segments, filter)?;
+    let vectors_deleted = delete_vectors(
+        segments,
+        op_num,
+        &affected_points,
+        vector_names,
+        max_segment_size_bytes,
+    )?;
 
     if vectors_deleted == 0 {
         // In case we didn't hit any points, we suggest this op_num to the segment-holder to make WAL acknowledge this operation.

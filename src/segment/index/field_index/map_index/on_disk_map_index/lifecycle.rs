@@ -1,16 +1,15 @@
 use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 
+use ahash::HashMap;
 use crate::common::bitvec::{BitSlice, DeletedBitVec};
 use crate::common::fs::{atomic_save_json, clear_disk_cache};
 use crate::common::mmap::AdviceSetting;
 use crate::common::persisted_hashmap::{Key, UniversalHashMap, serialize_hashmap};
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
-    CachedReadFs, MmapFile, OkNotFound, OpenOptions, Populate, UniversalRead, UniversalReadFs,
-    UniversalWrite, read_json_via,
+    CachedReadFs, OkNotFound, OpenOptions, Populate, UniversalRead, UniversalReadFs, read_json_via,
 };
-use ahash::HashMap;
 use fs_err as fs;
 
 use super::super::MapIndexKey;
@@ -46,14 +45,11 @@ where
     ) -> OperationResult<bool> {
         // Config
         let config_path = path.join(CONFIG_PATH);
-        if fs
-            .schedule_prefetch(&config_path, None, None)
-            .ok_not_found()?
-            .is_none()
-        {
+        if !fs.exists(&config_path)? {
             // If config doesn't exist, assume the index doesn't exist on disk
             return Ok(false);
         }
+        fs.schedule_open(&config_path, None, None);
 
         // Value to points
         let hashmap_path = path.join(HASHMAP_PATH);
@@ -61,10 +57,10 @@ where
             fs,
             &hashmap_path,
             Self::open_options(populate),
-        )?;
+        );
 
         // Point to values
-        OnDiskPointToValues::<N, S>::preopen(fs, path, populate)?;
+        OnDiskPointToValues::<N, S>::preopen(fs, path, populate);
 
         // Prefix index
         PrefixIndex::preopen(fs, path, populate)?;
@@ -75,7 +71,7 @@ where
             path,
             DELETED_PATH,
             Self::open_options(Populate::PreferBackground),
-        )?;
+        );
 
         Ok(true)
     }
@@ -132,6 +128,7 @@ where
             },
             total_key_value_pairs: config.total_key_value_pairs,
             compact_deleted_mask,
+            cold: !populate.to_bool::<S>(),
         }))
     }
 
@@ -187,6 +184,7 @@ where
             storage,
             total_key_value_pairs: _,
             compact_deleted_mask,
+            cold: _,
         } = self;
         let Storage {
             value_to_points,
@@ -216,13 +214,7 @@ where
     pub(crate) fn ram_usage_bytes(&self) -> usize {
         self.storage.ram_usage_bytes()
     }
-}
 
-impl<N, S> OnDiskMapIndex<N, S>
-where
-    N: MapIndexKey + Key + ?Sized,
-    S: UniversalWrite,
-{
     /// TODO: Use Fs to create config and hashmap files?
     pub fn build(
         fs: &S::Fs,
@@ -266,7 +258,7 @@ where
             build_prefix_index(path, entries.into_iter())?;
         }
 
-        OnDiskPointToValues::<N, MmapFile>::build_from_iter(
+        OnDiskPointToValues::<N, S>::build_from_iter(
             path,
             point_to_values.iter().enumerate().map(|(idx, values)| {
                 (

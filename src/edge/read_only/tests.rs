@@ -1,10 +1,13 @@
+#![allow(deprecated)]
 //! Leader + follower tests: a read-write [`EdgeShard`] (leader) writes to a directory and a
 //! [`ReadOnlyEdgeShard`] (follower) opened over the same directory serves reads, converging on the
-//! leader's flushed state after a [`refresh`](ReadOnlyEdgeShard::refresh).
+//! leader's flushed state after a [`live_reload`](ReadOnlyEdgeShard::live_reload).
 #![expect(clippy::wildcard_enum_match_arm, reason = "test code")]
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::common::flags::{FeatureFlags, init_feature_flags};
 use crate::common::universal_io::{MmapFile, MmapFs};
@@ -21,18 +24,32 @@ use uuid::Uuid;
 use crate::edge::config::vectors::EdgeVectorParams;
 use crate::edge::edge_shard::scan_segment_dirs;
 use crate::edge::read_only::{
-    LocalSegmentEnumerator, ManifestSegmentEnumerator, ReadOnlyEdgeShard, SegmentEnumerator,
+    ListedSegment, LocalSegmentEnumerator, ManifestSegmentEnumerator, ReadOnlyEdgeShard,
+    SegmentEnumerator,
 };
 use crate::edge::read_view::EdgeShardRead;
-use crate::edge::{
-    CountRequest, EdgeConfig, EdgeShard, RetrieveRequestBuilder, ScrollRequestBuilder,
-};
+use crate::edge::{CountRequest, EdgeConfig, EdgeShard, RetrieveRequestBuilder, ScrollRequestBuilder};
 
-const VECTOR_NAME: &str = "edge-ro-test-vector";
+pub(crate) const VECTOR_NAME: &str = "edge-ro-test-vector";
 
-fn test_config() -> EdgeConfig {
+/// Initialize the process-global feature flags the way a serverless
+/// deployment runs, which is what every edge shard serves in production.
+///
+/// Feature flags are first-init-wins for the whole process, so every fixture
+/// in this binary initializes the same set to stay deterministic regardless
+/// of test order. The field is private, set through the same route a config
+/// file takes.
+pub(crate) fn init_serverless_feature_flags() {
+    let flags: FeatureFlags = serde_json::from_str(r#"{ "serverless_compatible": true }"#).unwrap();
+    init_feature_flags(flags);
+}
+
+pub(crate) fn test_config() -> EdgeConfig {
+    init_serverless_feature_flags();
     EdgeConfig {
         on_disk_payload: Some(false),
+        payload_memory: None,
+        id_tracker_memory: None,
         vectors: HashMap::from([(
             VECTOR_NAME.to_string(),
             EdgeVectorParams {
@@ -42,6 +59,7 @@ fn test_config() -> EdgeConfig {
                 multivector_config: None,
                 datatype: None,
                 on_disk: None,
+                memory: None,
                 hnsw_config: None,
             },
         )]),
@@ -50,12 +68,13 @@ fn test_config() -> EdgeConfig {
         quantization_config: None,
         optimizers: None,
         wal_options: None,
+        wal_enabled: None,
         max_search_threads: None,
         search_pool_core: None,
     }
 }
 
-fn point(id: u64) -> PointStructPersisted {
+pub(crate) fn point(id: u64) -> PointStructPersisted {
     PointStructPersisted {
         id: ExtendedPointId::NumId(id),
         vector: VectorStructPersisted::from(VectorStructInternal::Named(HashMap::from([(
@@ -66,32 +85,34 @@ fn point(id: u64) -> PointStructPersisted {
     }
 }
 
-fn upsert(shard: &EdgeShard, ids: impl IntoIterator<Item = u64>) {
+pub(crate) fn upsert(shard: &EdgeShard, ids: impl IntoIterator<Item = u64>) {
     let points = ids.into_iter().map(point).collect::<Vec<_>>();
     shard
         .update(PointOperation(UpsertPoints(PointsList(points))))
         .unwrap();
 }
 
-fn delete(shard: &EdgeShard, ids: impl IntoIterator<Item = u64>) {
+pub(crate) fn delete(shard: &EdgeShard, ids: impl IntoIterator<Item = u64>) {
     let ids = ids.into_iter().map(ExtendedPointId::NumId).collect();
     shard.update(PointOperation(DeletePoints { ids })).unwrap();
 }
 
 /// Open a follower that discovers segments by scanning the directory (no manifest required) — used
-/// by the read/refresh tests, whose leaders don't write a manifest.
-fn open_follower(path: &std::path::Path) -> ReadOnlyEdgeShard<MmapFile> {
+/// by the read/live_reload tests, whose leaders don't write a manifest.
+pub(crate) fn open_follower(path: &std::path::Path) -> ReadOnlyEdgeShard<MmapFile> {
     ReadOnlyEdgeShard::<MmapFile>::open_with_enumerator(
         MmapFs,
         path,
         LocalSegmentEnumerator::new(path),
         None,
         None,
+        Default::default(),
+        &AtomicBool::new(false),
     )
     .unwrap()
 }
 
-fn exact_count(follower: &ReadOnlyEdgeShard<MmapFile>) -> usize {
+pub(crate) fn exact_count(follower: &ReadOnlyEdgeShard<MmapFile>) -> usize {
     follower.count(CountRequest::new()).unwrap()
 }
 
@@ -100,7 +121,7 @@ fn leader_exact_count(leader: &EdgeShard) -> usize {
 }
 
 /// Scrolled point ids (sorted) visible to the follower.
-fn scrolled_ids(follower: &ReadOnlyEdgeShard<MmapFile>) -> Vec<ExtendedPointId> {
+pub(crate) fn scrolled_ids(follower: &ReadOnlyEdgeShard<MmapFile>) -> Vec<ExtendedPointId> {
     let (records, _) = follower
         .scroll(
             ScrollRequestBuilder::new()
@@ -115,7 +136,7 @@ fn scrolled_ids(follower: &ReadOnlyEdgeShard<MmapFile>) -> Vec<ExtendedPointId> 
 }
 
 /// Assert each id is retrievable from the follower with its expected vector `[id as f32]`.
-fn assert_follower_vectors(follower: &ReadOnlyEdgeShard<MmapFile>, ids: &[u64]) {
+pub(crate) fn assert_follower_vectors(follower: &ReadOnlyEdgeShard<MmapFile>, ids: &[u64]) {
     let point_ids = ids
         .iter()
         .map(|id| ExtendedPointId::NumId(*id))
@@ -159,7 +180,7 @@ fn follower_sees_flushed_data() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
 
     assert_eq!(exact_count(&follower), 100);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -192,6 +213,8 @@ fn follower_with_load_profile_serves_reads() {
         LocalSegmentEnumerator::new(dir.path()),
         None,
         Some(scroll_request.load_profile()),
+        Default::default(),
+        &AtomicBool::new(false),
     )
     .unwrap();
 
@@ -201,15 +224,15 @@ fn follower_with_load_profile_serves_reads() {
     // Reads outside the profile (vectors are parked cold for a scroll) still work.
     assert_follower_vectors(&follower, &[1, 50, 100]);
 
-    // Segments discovered by a refresh load under the same profile.
+    // Segments discovered by a live_reload load under the same profile.
     upsert(&leader, 101..=150);
     leader.flush().unwrap();
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 150);
 }
 
 #[test]
-fn refresh_picks_up_incremental_writes() {
+fn live_reload_picks_up_incremental_writes() {
     let dir = tempfile::Builder::new()
         .prefix("edge-ro-incremental")
         .tempdir()
@@ -220,13 +243,13 @@ fn refresh_picks_up_incremental_writes() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 50);
 
     // Second batch: appended in place to the same (appendable) segment.
     upsert(&leader, 51..=100);
     leader.flush().unwrap();
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
 
     assert_eq!(exact_count(&follower), 100);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -245,12 +268,12 @@ fn follower_reflects_deletes() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 100);
 
     delete(&leader, 1..=40);
     leader.flush().unwrap();
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
 
     assert_eq!(exact_count(&follower), 60);
     assert_eq!(exact_count(&follower), leader_exact_count(&leader));
@@ -282,14 +305,14 @@ fn follower_tracks_optimization_swap() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 700);
 
     // Vacuum rebuilds the segment under a new UUID and removes the old one.
     let optimized = leader.optimize().unwrap();
     assert!(optimized, "expected a vacuum optimization to run");
     leader.flush().unwrap();
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
 
     // Follower drops the old UUID, opens the new one, and serves the same data.
     assert_eq!(exact_count(&follower), 700);
@@ -298,7 +321,7 @@ fn follower_tracks_optimization_swap() {
 }
 
 #[test]
-fn refresh_on_unchanged_dir_is_noop() {
+fn live_reload_on_unchanged_dir_is_noop() {
     let dir = tempfile::Builder::new()
         .prefix("edge-ro-noop")
         .tempdir()
@@ -309,12 +332,12 @@ fn refresh_on_unchanged_dir_is_noop() {
     leader.flush().unwrap();
 
     let follower = open_follower(dir.path());
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
     let before = exact_count(&follower);
 
-    // Repeated refreshes without leader changes must be stable.
-    follower.refresh().unwrap();
-    follower.refresh().unwrap();
+    // Repeated live_reloads without leader changes must be stable.
+    follower.live_reload().unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), before);
     assert_eq!(before, 10);
 }
@@ -343,10 +366,10 @@ fn open_without_config_derives_from_segments() {
 }
 
 /// A caller-provided config overrides tunables at open only: `vectors` still derive from the
-/// segments (so reads work with a vectors-less provided config), while [`refresh`] re-derives the
+/// segments (so reads work with a vectors-less provided config), while [`live_reload`] re-derives the
 /// config from the segments alone.
 ///
-/// [`refresh`]: ReadOnlyEdgeShard::refresh
+/// [`live_reload`]: ReadOnlyEdgeShard::live_reload
 #[test]
 fn provided_config_overrides_tunables_at_open() {
     let dir = tempfile::Builder::new()
@@ -361,12 +384,15 @@ fn provided_config_overrides_tunables_at_open() {
     // Tunables only — no vector params. Those must come from the segments.
     let provided = EdgeConfig {
         on_disk_payload: None,
+        payload_memory: None,
+        id_tracker_memory: None,
         vectors: HashMap::new(),
         sparse_vectors: HashMap::new(),
         hnsw_config: None,
         quantization_config: None,
         optimizers: None,
         wal_options: None,
+        wal_enabled: None,
         max_search_threads: Some(2),
         search_pool_core: None,
     };
@@ -377,6 +403,8 @@ fn provided_config_overrides_tunables_at_open() {
         LocalSegmentEnumerator::new(dir.path()),
         Some(provided),
         None,
+        Default::default(),
+        &AtomicBool::new(false),
     )
     .unwrap();
 
@@ -386,15 +414,13 @@ fn provided_config_overrides_tunables_at_open() {
     assert_eq!(config.on_disk_payload, Some(false));
     // Explicitly provided tunable: wins over the derived config.
     assert_eq!(config.max_search_threads, Some(2));
-    // The search pool is sized from the provided tunable, not from the CPU count.
-    assert_eq!(follower.search_pool.current_num_threads(), 2);
     assert_eq!(exact_count(&follower), 10);
 
-    // Refresh re-derives the config from the segments alone: the provided tunables are dropped
+    // live_reload re-derives the config from the segments alone: the provided tunables are dropped
     // (segments never carry `max_search_threads`), the segment-derived values remain.
     upsert(&leader, 11..=15);
     leader.flush().unwrap();
-    follower.refresh().unwrap();
+    follower.live_reload().unwrap();
 
     let config = follower.config_snapshot();
     assert!(config.vectors.contains_key(VECTOR_NAME));
@@ -412,10 +438,21 @@ struct ExcludingEnumerator {
 }
 
 impl SegmentEnumerator for ExcludingEnumerator {
-    fn list_segments(&self) -> OperationResult<HashMap<Uuid, PathBuf>> {
+    fn list_segments(&self) -> OperationResult<HashMap<Uuid, ListedSegment>> {
         let mut segments = scan_segment_dirs(&self.segments_path)?;
         segments.remove(&self.exclude);
-        Ok(segments)
+        Ok(segments
+            .into_iter()
+            .map(|(uuid, path)| {
+                (
+                    uuid,
+                    ListedSegment {
+                        path,
+                        writable: true,
+                    },
+                )
+            })
+            .collect())
     }
 }
 
@@ -450,12 +487,14 @@ fn follower_uses_injected_enumerator() {
         },
         None,
         None,
+        Default::default(),
+        &AtomicBool::new(false),
     )
     .unwrap();
     assert_eq!(follower.segments_count(), all_segments.len() - 1);
 
-    // A refresh still goes through the same enumerator, so the hidden segment stays hidden.
-    follower.refresh().unwrap();
+    // A live_reload still goes through the same enumerator, so the hidden segment stays hidden.
+    follower.live_reload().unwrap();
     assert_eq!(follower.segments_count(), all_segments.len() - 1);
 }
 
@@ -497,15 +536,10 @@ fn manifest_enumerator_requires_manifest() {
 /// its segments, and a follower opened over the same directory loads through it.
 #[test]
 fn leader_writes_manifest_and_follower_loads_it() {
-    let mut flags = FeatureFlags::default();
-    flags.write_segment_manifest = true;
-    init_feature_flags(flags);
-
-    // Another test in this process may have initialized flags first; the assertions below only hold
-    // with the flag enabled.
-    if !crate::common::flags::feature_flags().write_segment_manifest {
-        return;
-    }
+    // Serverless mode implies `write_segment_manifest`, which the assertions
+    // below rely on.
+    init_serverless_feature_flags();
+    assert!(common::flags::feature_flags().write_segment_manifest);
 
     let dir = tempfile::Builder::new()
         .prefix("edge-ro-manifest-write")
@@ -534,12 +568,195 @@ fn leader_writes_manifest_and_follower_loads_it() {
     assert_eq!(from_manifest, on_disk);
 
     // The follower discovers and serves the data through the manifest.
-    let provided = EdgeConfig {
-        max_search_threads: Some(1),
-        ..EdgeConfig::default()
-    };
-    let follower = ReadOnlyEdgeShard::<MmapFile>::open_mmap(dir.path(), Some(provided)).unwrap();
-    assert_eq!(follower.search_pool.current_num_threads(), 1);
-    follower.refresh().unwrap();
+    let follower = ReadOnlyEdgeShard::<MmapFile>::open_mmap(dir.path()).unwrap();
+    follower.live_reload().unwrap();
     assert_eq!(exact_count(&follower), 100);
+}
+
+fn assert_cancelled<T>(result: OperationResult<T>) {
+    assert!(matches!(
+        result,
+        Err(segment::common::operation_error::OperationError::Cancelled { .. })
+    ));
+}
+
+/// A directory-scanning [`SegmentEnumerator`] that, once armed, sets the shared stop flag from
+/// inside `list_segments`: a deterministic way to cancel a live_reload right after discovery, once
+/// it is under way but before any segment is loaded or swapped in.
+struct CancelOnList {
+    inner: LocalSegmentEnumerator,
+    stopped: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+}
+
+impl SegmentEnumerator for CancelOnList {
+    fn list_segments(&self) -> OperationResult<HashMap<Uuid, ListedSegment>> {
+        if self.armed.load(Ordering::Relaxed) {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        self.inner.list_segments()
+    }
+}
+
+#[test]
+fn open_rejects_a_cancelled_flag() {
+    init_serverless_feature_flags();
+    let dir = tempfile::tempdir().unwrap();
+    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
+    upsert(&leader, 1..=10);
+    leader.flush().unwrap();
+
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert_cancelled(ReadOnlyEdgeShard::<MmapFile>::open_with_cancellation(
+        MmapFs,
+        dir.path(),
+        None,
+        None,
+        stopped.clone(),
+    ));
+    assert_cancelled(ReadOnlyEdgeShard::<MmapFile>::open_with_enumerator(
+        MmapFs,
+        dir.path(),
+        LocalSegmentEnumerator::new(dir.path()),
+        None,
+        None,
+        Default::default(),
+        &stopped,
+    ));
+    assert!(stopped.load(Ordering::Relaxed));
+
+    // An unset flag opens exactly like the plain open and is left unset.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let follower = ReadOnlyEdgeShard::<MmapFile>::open_with_cancellation(
+        MmapFs,
+        dir.path(),
+        None,
+        None,
+        stopped.clone(),
+    )
+    .unwrap();
+    assert_eq!(exact_count(&follower), 10);
+    assert_eq!(
+        follower.segments_count(),
+        ReadOnlyEdgeShard::<MmapFile>::open_mmap(dir.path())
+            .unwrap()
+            .segments_count()
+    );
+    assert!(!stopped.load(Ordering::Relaxed));
+}
+
+#[test]
+fn live_reload_rejects_a_cancelled_flag_and_keeps_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
+    upsert(&leader, 1..=10);
+    leader.flush().unwrap();
+    let follower = open_follower(dir.path());
+    assert_eq!(exact_count(&follower), 10);
+
+    upsert(&leader, 11..=20);
+    leader.flush().unwrap();
+
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert_cancelled(follower.live_reload_with_cancellation(stopped.clone()));
+    assert!(stopped.load(Ordering::Relaxed));
+    // Nothing was picked up, and the previous state is still served.
+    assert_eq!(exact_count(&follower), 10);
+
+    // A cancellation is scoped to its flag, not stored on the shard.
+    let stopped = Arc::new(AtomicBool::new(false));
+    follower
+        .live_reload_with_cancellation(stopped.clone())
+        .unwrap();
+    assert!(!stopped.load(Ordering::Relaxed));
+    assert_eq!(exact_count(&follower), 20);
+    assert_eq!(scrolled_ids(&follower).len(), 20);
+}
+
+#[test]
+fn cancellation_after_discovery_leaves_the_shard_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
+    upsert(&leader, 1..=10);
+    leader.flush().unwrap();
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let follower = ReadOnlyEdgeShard::<MmapFile>::open_with_enumerator(
+        MmapFs,
+        dir.path(),
+        CancelOnList {
+            inner: LocalSegmentEnumerator::new(dir.path()),
+            stopped: stopped.clone(),
+            armed: armed.clone(),
+        },
+        None,
+        None,
+        Default::default(),
+        &stopped,
+    )
+    .unwrap();
+    assert_eq!(exact_count(&follower), 10);
+    let segments_before = follower.segments_count();
+
+    // New leader segments appear; the follower discovers them and is cancelled right after.
+    upsert(&leader, 11..=30);
+    leader.flush().unwrap();
+    armed.store(true, Ordering::Relaxed);
+    assert_cancelled(follower.live_reload_with_cancellation(stopped.clone()));
+    assert!(stopped.load(Ordering::Relaxed));
+
+    // The discovered segments were neither loaded nor swapped in.
+    assert_eq!(follower.segments_count(), segments_before);
+    assert_eq!(exact_count(&follower), 10);
+
+    // The plain live_reload is unaffected by the earlier cancellation.
+    armed.store(false, Ordering::Relaxed);
+    follower.live_reload().unwrap();
+    assert_eq!(exact_count(&follower), 30);
+}
+
+/// A segment whose reload failed is reopened in place: it serves the leader's
+/// current state, and later reloads continue from the reopened segment.
+#[test]
+fn failed_reload_reopens_segment() {
+    let dir = tempfile::Builder::new()
+        .prefix("edge-ro-reopen")
+        .tempdir()
+        .unwrap();
+
+    let leader = EdgeShard::new(dir.path(), test_config()).unwrap();
+    upsert(&leader, 1..=10);
+    leader.flush().unwrap();
+    let follower = open_follower(dir.path());
+    assert_eq!(exact_count(&follower), 10);
+
+    upsert(&leader, 11..=20);
+    leader.flush().unwrap();
+    let segments: Vec<_> = {
+        let holder = follower.segments.read();
+        holder
+            .uuids()
+            .into_iter()
+            .filter_map(|uuid| holder.segment_arc(&uuid))
+            .collect()
+    };
+    for segment in segments {
+        let injected = crate::segment::common::operation_error::OperationError::service_error("injected");
+        crate::edge::read_only::load::reopen_after_failed_reload(
+            &mut segment.write(),
+            injected,
+            &MmapFs,
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(exact_count(&follower), 20);
+    assert_follower_vectors(&follower, &[1, 20]);
+
+    upsert(&leader, 21..=30);
+    leader.flush().unwrap();
+    follower.live_reload().unwrap();
+    assert_eq!(exact_count(&follower), 30);
+    assert_follower_vectors(&follower, &[30]);
 }

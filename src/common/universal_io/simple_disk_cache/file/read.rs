@@ -2,8 +2,11 @@
 //! surface. The heavy lifting lives elsewhere: first-use init in [`super::init`],
 //! growth handling in [`super::reopen`].
 use std::borrow::Cow;
+use std::future::ready;
 use std::ops::Range;
 use std::path::Path;
+
+use futures::FutureExt as _;
 
 use super::DiskCache;
 use crate::common::ext::aligned_vec::ACow;
@@ -11,7 +14,7 @@ use crate::common::generic_consts::{AccessPattern, Sequential};
 use crate::common::universal_io::cached_fs::FileInfo;
 use crate::common::universal_io::simple_disk_cache::fs::DiskCacheFs;
 use crate::common::universal_io::simple_disk_cache::pipeline::DiskCachePipeline;
-use crate::common::universal_io::simple_disk_cache::{BLOCK_SIZE, DiskCacheRemote};
+use crate::common::universal_io::simple_disk_cache::{BLOCK_SIZE, DiskCacheRemote, to_block_range};
 use crate::common::universal_io::{
     Item, ReadPipeline, ReadRange, UioResult, UniversalKind, UniversalRead, UserData,
 };
@@ -20,18 +23,19 @@ impl<R> DiskCache<R>
 where
     R: DiskCacheRemote,
 {
-    /// Make sure every byte in the range `byte_start..remote_len` is present on the local file
+    /// Make sure every byte from `byte_start` to the end of the file is present on the local file
     fn populate_from(&self, byte_start: u64) -> UioResult<()> {
         if crate::common::low_memory::low_memory_mode().skip_populate() {
             return Ok(());
         }
 
-        let remote_len = self.state()?.remote.len::<u8>()?;
-        if remote_len == 0 {
+        // The mirror is sized to the remote file on init: no remote round-trip needed
+        let len = self.len::<u8>()?;
+        if len == 0 {
             return Ok(());
         }
 
-        let one_byte_per_block = (byte_start..remote_len)
+        let one_byte_per_block = (byte_start..len)
             .step_by(BLOCK_SIZE)
             .map(|byte_offset| ((), ReadRange::one(byte_offset)));
 
@@ -58,15 +62,23 @@ where
         R: 'a,
         U: UserData;
 
-    fn reopen(&mut self) -> UioResult<()> {
+    fn live_reload(&mut self) -> UioResult<()> {
         self.reopen_impl()
     }
 
-    fn schedule_reopen<F: FnOnce(&Path) -> Option<FileInfo>>(
-        &mut self,
+    fn live_preload<F: FnOnce(&Path) -> Option<FileInfo>>(
+        &self,
         get_file_info: F,
-    ) -> UioResult<()> {
-        self.schedule_reopen_impl(get_file_info)
+    ) -> UioResult<impl Future<Output = UioResult<()>> + Send + 'static> {
+        let mut future = self.live_preload_impl(get_file_info)?;
+
+        // Poll once so that actual async work begins right away
+        let future = match (&mut future).now_or_never() {
+            Some(result) => ready(result).left_future(),
+            None => future.right_future(),
+        };
+
+        Ok(future.map(|result| result.map_err(|err| err.duplicate())))
     }
 
     fn read_bytes<P: AccessPattern>(
@@ -99,11 +111,22 @@ where
         false
     }
 
+    fn will_need(&self, byte_ranges: impl Iterator<Item = Range<u64>>) {
+        // Only fetched blocks of an already-live mirror: the rest are fetched
+        // on read anyway.
+        if let Some(ready) = self.maybe_ready() {
+            let local = ready.local;
+            local.mmap().will_need(
+                byte_ranges.filter(|range| local.contains(to_block_range(range.clone()))),
+            );
+        }
+    }
+
     fn clear_ram_cache(&self) -> UioResult<()> {
         // Only touch an already-live mirror; don't force initialization just to
         // clear a cache that may not exist yet.
-        if self.is_ready() {
-            self.state()?.local.mmap().clear_ram_cache()?;
+        if let Some(ready) = self.maybe_ready() {
+            ready.local.mmap().clear_ram_cache()?;
         }
         Ok(())
     }

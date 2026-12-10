@@ -1,6 +1,8 @@
 mod chunked_vectors;
 pub mod common;
 pub mod dense;
+pub mod graph_inline;
+pub mod graph_vectors;
 mod memory_reporter;
 pub mod multi_dense;
 mod prefill_deleted;
@@ -11,6 +13,7 @@ pub mod raw_scorer;
 pub mod read_only;
 pub mod sparse;
 pub mod turbo;
+pub mod update_only;
 mod vector_storage_base;
 pub mod volatile_chunked_vectors;
 

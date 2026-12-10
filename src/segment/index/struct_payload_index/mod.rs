@@ -1,4 +1,5 @@
 mod build;
+mod nested;
 mod payload_index;
 mod read_view;
 
@@ -7,15 +8,17 @@ pub use read_view::{IdsConditionChecker, StructPayloadIndexReadView};
 pub mod read_only;
 #[cfg(test)]
 mod tests;
+pub mod update_only;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::defaults::log_load_timing;
 use atomic_refcell::AtomicRefCell;
+use crate::common::ambient;
+use crate::common::defaults::log_load_timing;
+use crate::common::reason::reason;
 use fs_err as fs;
 
 use super::field_index::FieldIndex;
@@ -24,10 +27,10 @@ use super::payload_config::{FullPayloadIndexType, PayloadFieldSchemaWithIndexTyp
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::common::utils::IndexesMap;
 use crate::segment::id_tracker::{IdTrackerEnum, IdTrackerRead};
-use crate::segment::index::payload_config::{self, PayloadConfig};
+use crate::segment::index::payload_config::PayloadConfig;
 use crate::segment::index::visited_pool::VisitedPool;
 use crate::segment::payload_storage::payload_storage_enum::PayloadStorageEnum;
-use crate::segment::types::{Memory, PayloadFieldSchema, PayloadKeyType, VectorNameBuf};
+use crate::segment::types::{PayloadFieldSchema, PayloadKeyType, VectorNameBuf};
 use crate::segment::vector_storage::VectorStorageEnum;
 
 /// Desired storage type for payload indices of a segment.
@@ -75,11 +78,20 @@ pub struct StructPayloadIndex {
     pub(super) visited_pool: VisitedPool,
     /// Desired storage type for payload indices, used in builder to pick correct type
     storage_type: StorageType,
+    /// Whether the value mappings of field indices built from now on are journaled, see
+    /// [`Self::disable_journal`]
+    journaled: bool,
 }
 
 impl StructPayloadIndex {
     fn config_path(&self) -> PathBuf {
         PayloadConfig::get_config_path(&self.path)
+    }
+
+    /// Don't journal the value mappings of field indices built from now on, see
+    /// [`Blobstore::disable_journal`](blobstore::Blobstore::disable_journal).
+    pub fn disable_journal(&mut self) {
+        self.journaled = false;
     }
 
     pub(super) fn save_config(&self) -> OperationResult<()> {
@@ -123,9 +135,16 @@ impl StructPayloadIndex {
         let id_tracker_borrow = self.id_tracker.borrow();
         let deleted_points = id_tracker_borrow.deleted_point_bitslice();
         let mut rebuild = false;
+        let mut load_error = None;
         let mut is_dirty = false;
 
-        let mut indexes = if payload_schema.types.is_empty() {
+        let nested = payload_schema.schema.nested();
+
+        let mut indexes = if nested.is_some() && payload_schema.types.is_empty() {
+            // No exact index types to open per element
+            rebuild = true;
+            vec![]
+        } else if payload_schema.types.is_empty() {
             let selector = self.selector(&payload_schema.schema);
             let indexes = selector.new_index(
                 field,
@@ -146,7 +165,8 @@ impl StructPayloadIndex {
                 if let Some(null_index) = selector.new_null_index(
                     field,
                     create_if_missing,
-                    &id_tracker_borrow,
+                    id_tracker_borrow.total_point_count(),
+                    deleted_points,
                     selector.default_mutability(),
                 )? {
                     indexes.push(null_index);
@@ -168,39 +188,56 @@ impl StructPayloadIndex {
                 // Load each index
                 .map(|index| {
                     let selector = self.selector_with_type(index, &payload_schema.schema);
-                    selector.new_index_with_type(
-                        field,
-                        &payload_schema.schema,
-                        index,
-                        create_if_missing,
-                        &id_tracker_borrow,
-                        deleted_points,
-                    )
+                    match nested {
+                        Some(array_key) => self.open_nested_index(
+                            &selector,
+                            field,
+                            array_key,
+                            &payload_schema.schema,
+                            index,
+                            create_if_missing,
+                            &id_tracker_borrow,
+                        ),
+                        None => selector.new_index_with_type(
+                            field,
+                            &payload_schema.schema,
+                            index,
+                            create_if_missing,
+                            id_tracker_borrow.total_point_count(),
+                            deleted_points,
+                        ),
+                    }
                 })
                 // Interrupt loading indices if one fails to load
                 // Set rebuild flag if any index fails to load
                 .take_while(|index| {
                     let is_loaded = index.as_ref().is_ok_and(|index| index.is_some());
                     rebuild |= !is_loaded;
+                    if let Err(err) = index {
+                        load_error = Some(err.to_string());
+                    }
                     is_loaded
                 })
                 .filter_map(|index| index.transpose())
                 .collect::<OperationResult<Vec<_>>>()?
         };
 
-        // TODO(rocksdb): review leftover code in this function
-
         // If index is not properly loaded or when migrating, rebuild indices
         if rebuild {
-            log::debug!("Rebuilding payload index for field `{field}`...");
+            match &load_error {
+                // For example corrupt index data, repaired by rebuilding from payload storage
+                Some(err) => log::warn!(
+                    "Failed to load payload index for field `{field}` at {}, rebuilding it: {err}",
+                    self.path.display(),
+                ),
+                None => log::debug!("Rebuilding payload index for field `{field}`..."),
+            }
             // Close any partially-loaded index storages first: the rebuild wipes
             // their directories before building fresh.
             indexes.clear();
-            indexes = self.build_field_indexes(
-                field,
-                &payload_schema.schema,
-                &HardwareCounterCell::disposable(), // Internal operation
-            )?;
+            indexes = ambient::unmeasured(reason("Internal operation"), || {
+                self.build_field_indexes(field, &payload_schema.schema)
+            })?;
 
             // The durable config keeps listing this field: persist the rebuilt data
             // now, or a crash before the next flush cycle would leave the config
@@ -244,6 +281,7 @@ impl StructPayloadIndex {
             path: path.to_owned(),
             visited_pool: Default::default(),
             storage_type,
+            journaled: true,
         };
 
         if !index.config_path().exists() {
@@ -315,25 +353,15 @@ impl StructPayloadIndex {
         index_type: &FullPayloadIndexType,
         payload_schema: &PayloadFieldSchema,
     ) -> IndexSelector<'_> {
-        match index_type.storage_type {
-            payload_config::StorageType::Gridstore => IndexSelector::Appendable { dir: &self.path },
-            payload_config::StorageType::Mmap { is_on_disk } => {
-                // The persisted flag records the structural variant (heap wrapper vs mmap) the
-                // index was built with; the schema's requested placement refines cold vs cached
-                // for the mmap variant.
-                let memory = if is_on_disk {
-                    match payload_schema.memory_placement() {
-                        Memory::Cached => Memory::Cached,
-                        Memory::Cold | Memory::Pinned => Memory::Cold,
-                    }
-                } else {
-                    Memory::Pinned
-                };
-                IndexSelector::NonAppendable {
-                    dir: &self.path,
-                    memory,
-                }
-            }
+        match index_type
+            .storage_type
+            .immutable_memory(payload_schema.memory_placement())
+        {
+            None => IndexSelector::Appendable { dir: &self.path },
+            Some(memory) => IndexSelector::NonAppendable {
+                dir: &self.path,
+                memory,
+            },
         }
     }
 
@@ -358,7 +386,7 @@ impl StructPayloadIndex {
     pub fn clear_cache_if_on_disk(&self) -> OperationResult<()> {
         for field_indexes in self.field_indexes.values() {
             for index in field_indexes {
-                if index.is_on_disk() {
+                if index.is_cold() {
                     index.clear_cache()?;
                 }
             }

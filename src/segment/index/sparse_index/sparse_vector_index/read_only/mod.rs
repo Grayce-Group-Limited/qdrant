@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use atomic_refcell::AtomicRefCell;
 use crate::common::generic_consts::Sequential;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::storage_version::StorageVersion as _;
@@ -13,7 +14,6 @@ use crate::sparse::SearchScratchPool;
 use crate::sparse::common::sparse_vector::SparseVector;
 use crate::sparse::index::inverted_index::inverted_index_ram::InvertedIndexRam;
 use crate::sparse::index::inverted_index::{InvertedIndex, InvertedIndexReadOnly};
-use atomic_refcell::AtomicRefCell;
 
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::id_tracker::IdTrackerRead;
@@ -228,8 +228,14 @@ impl<S: UniversalReadExt> ReadOnlySparseVectorIndex<S, InvertedIndexRam> {
             }
             indices_tracker.register_indices(vector);
             let vector = indices_tracker.remap_vector(vector.to_owned());
-            inverted_index.upsert(id, vector, None);
-        });
+            // A retried reload replays offsets an earlier, failed attempt already
+            // indexed (an appended offset never changes its vector): replay those
+            // as an update of the same vector, so the vector count (IDF's N) and
+            // total size are not counted twice.
+            let indexed = inverted_index.contains(id, &vector);
+            let old_vector = indexed.then(|| vector.clone());
+            inverted_index.upsert(id, vector, old_vector);
+        })?;
         result
     }
 }

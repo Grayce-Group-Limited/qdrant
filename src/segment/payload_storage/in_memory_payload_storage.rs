@@ -1,5 +1,5 @@
-use crate::common::types::PointOffsetType;
 use ahash::AHashMap;
+use crate::common::types::PointOffsetType;
 
 use crate::segment::types::Payload;
 

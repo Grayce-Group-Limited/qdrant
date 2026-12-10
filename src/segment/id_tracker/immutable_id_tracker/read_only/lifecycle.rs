@@ -1,26 +1,37 @@
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::bitvec::BitVec;
 use crate::common::generic_consts::Sequential;
 use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitslice::StoredBitSlice;
+use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
-    CachedReadFs, OpenOptions, Populate, ReadRange, TypedStorage, UniversalRead,
-    UniversalReadFileOps, UniversalReadFs,
+    CachedReadFs, OpenOptions, Populate, ReadRange, TypedStorage, UniversalRead, UniversalReadFs,
 };
 
 use super::ReadOnlyImmutableIdTracker;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::id_tracker::compressed::versions_store::CompressedVersions;
 use crate::segment::id_tracker::immutable_id_tracker::deleted_storage::deleted_path;
-use crate::segment::id_tracker::immutable_id_tracker::mappings_storage::{
-    load_mapping, mappings_path,
-};
+use crate::segment::id_tracker::immutable_id_tracker::mappings_storage::{load_mapping, mappings_path};
 use crate::segment::id_tracker::immutable_id_tracker::versions_storage::version_mapping_path;
 use crate::segment::types::SeqNumberType;
 
 impl<S: UniversalRead> ReadOnlyImmutableIdTracker<S> {
+    /// No commit mark: the format is fully committed once present.
+    pub fn commit_mark_path(_segment_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// No commit mark, so no bound: see [`Self::commit_mark_path`].
+    pub fn max_committed_offset(
+        _fs: &impl CachedReadFs,
+        _segment_path: &Path,
+    ) -> Option<PointOffsetType> {
+        None
+    }
+
     pub(super) fn open_options() -> OpenOptions {
         OpenOptions {
             writeable: false,
@@ -39,15 +50,15 @@ impl<S: UniversalRead> ReadOnlyImmutableIdTracker<S> {
         fs: &impl CachedReadFs<File = S>,
         segment_path: &Path,
     ) -> OperationResult<bool> {
-        if !UniversalReadFileOps::exists(fs, &mappings_path(segment_path))? {
+        if !UniversalReadFs::exists(fs, &mappings_path(segment_path))? {
             return Ok(false);
         }
 
         let options = Self::open_options();
 
-        fs.schedule_prefetch(&deleted_path(segment_path), Some(options), None)?;
-        fs.schedule_prefetch(&version_mapping_path(segment_path), Some(options), None)?;
-        fs.schedule_prefetch(&mappings_path(segment_path), Some(options), None)?;
+        fs.schedule_open(&deleted_path(segment_path), Some(options), None);
+        fs.schedule_open(&version_mapping_path(segment_path), Some(options), None);
+        fs.schedule_open(&mappings_path(segment_path), Some(options), None);
 
         Ok(true)
     }
@@ -69,7 +80,7 @@ impl<S: UniversalRead> ReadOnlyImmutableIdTracker<S> {
         fs: &impl UniversalReadFs<File = S>,
         segment_path: &Path,
     ) -> OperationResult<Option<Self>> {
-        if !UniversalReadFileOps::exists(fs, &mappings_path(segment_path))? {
+        if !UniversalReadFs::exists(fs, &mappings_path(segment_path))? {
             return Ok(None);
         }
         Ok(Some(Self::open(fs, segment_path)?))

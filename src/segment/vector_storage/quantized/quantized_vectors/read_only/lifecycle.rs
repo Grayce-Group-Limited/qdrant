@@ -12,9 +12,7 @@ use strum::IntoEnumIterator;
 use super::ReadOnlyQuantizedVectors;
 use super::storage::ReadOnlyQuantizedVectorStorage;
 use crate::segment::common::operation_error::OperationResult;
-use crate::segment::types::{
-    Distance, Memory, MultiVectorConfig, VectorDataConfig, VectorStorageDatatype,
-};
+use crate::segment::types::{Distance, Memory, MultiVectorConfig, VectorDataConfig, VectorStorageDatatype};
 use crate::segment::vector_storage::quantized::quantized_chunked_mmap_storage::QuantizedChunkedStorageRead;
 use crate::segment::vector_storage::quantized::quantized_multivector_storage::{
     MultivectorOffsetsStorageChunkedRead, MultivectorOffsetsStorageMmap,
@@ -62,24 +60,21 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
             return Ok(());
         };
         let multivector = vector_config.multivector_config.is_some();
-        let on_disk_vector_storage = vector_config.storage_type.is_on_disk();
+        let cold_vector_storage = vector_config.storage_memory().is_cold();
 
         // Config; `open` reads it off the parked handle.
         let config_path = QuantizedVectors::get_config_path(path);
-        if fs
-            .schedule_prefetch(&config_path, None, None)
-            .ok_not_found()?
-            .is_none()
-        {
+        if !fs.exists(&config_path)? {
             return Ok(());
         }
+        fs.schedule_open(&config_path, None, None);
 
         // Per-method metadata
-        fs.schedule_prefetch(&QuantizedVectors::get_meta_path(path), None, None)?;
+        fs.schedule_open(&QuantizedVectors::get_meta_path(path), None, None);
 
         let placement = QuantizedVectors::memory_placement(
             quantization_config.memory_placement(),
-            on_disk_vector_storage,
+            cold_vector_storage,
         )
         .with_populate_override(populate_override);
         let populate = match placement {
@@ -121,9 +116,9 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
                 QuantizedVectorsStorageType::Immutable => {
                     if fs.exists(&data_path)? {
                         match placement {
-                            Memory::Pinned => QuantizedRamStorage::preopen(fs, &data_path)?,
+                            Memory::Pinned => QuantizedRamStorage::preopen(fs, &data_path),
                             Memory::Cached | Memory::Cold => {
-                                QuantizedStorage::<S>::preopen(fs, &data_path, data_populate)?
+                                QuantizedStorage::<S>::preopen(fs, &data_path, data_populate)
                             }
                         }
                     }
@@ -137,7 +132,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
                                     fs,
                                     &offsets_path,
                                     populate,
-                                )?
+                                )
                             }
                         }
                     }
@@ -171,20 +166,19 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
     /// chunked format (the latter only produced by Binary/TurboQuant). Unlike
     /// [`QuantizedVectors::load`], this never creates or quantizes anything.
     ///
-    /// `distance`, `datatype`, `multivector_config` and `on_disk_vector_storage` describe
+    /// `distance`, `datatype`, `multivector_config` and `cold_vector_storage` describe
     /// the original (source) vector storage this quantization was built for.
     /// `populate_override` mirrors [`preopen`](Self::preopen): it demotes the effective
     /// placement — a demoted pinned placement opens the lazy mmap loaders over the same
     /// flat files instead of the RAM ones, and a demoted cached placement skips the
     /// page-cache priming.
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
         distance: Distance,
         datatype: VectorStorageDatatype,
         multivector_config: Option<&MultiVectorConfig>,
-        on_disk_vector_storage: bool,
+        cold_vector_storage: bool,
         populate_override: Option<Populate>,
     ) -> OperationResult<Option<Self>> {
         let config_path = QuantizedVectors::get_config_path(path);
@@ -195,7 +189,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         };
 
         let memory_placement = config
-            .memory_placement(on_disk_vector_storage)
+            .memory_placement(cold_vector_storage)
             .with_populate_override(populate_override);
 
         let storage_impl = match multivector_config {
@@ -204,10 +198,10 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
                 path,
                 &config,
                 multivector_config,
-                on_disk_vector_storage,
+                cold_vector_storage,
                 memory_placement,
             )?,
-            None => Self::open_single(fs, path, &config, on_disk_vector_storage, memory_placement)?,
+            None => Self::open_single(fs, path, &config, cold_vector_storage, memory_placement)?,
         };
 
         let quantized_vectors =
@@ -228,10 +222,10 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
     /// itself never gets *warmer* than the config, so the reverse cannot happen).
     fn placed_storage_kind(
         config: &QuantizedVectorsConfig,
-        on_disk_vector_storage: bool,
+        cold_vector_storage: bool,
         memory_placement: Memory,
     ) -> OperationResult<QuantizedStorageKind> {
-        let storage_kind = config.storage_kind(on_disk_vector_storage)?;
+        let storage_kind = config.storage_kind(cold_vector_storage)?;
         let storage_kind = match memory_placement {
             Memory::Pinned => storage_kind,
             Memory::Cached | Memory::Cold => storage_kind.demote_ram_to_mmap(),
@@ -243,7 +237,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
         config: &QuantizedVectorsConfig,
-        on_disk_vector_storage: bool,
+        cold_vector_storage: bool,
         memory_placement: Memory,
     ) -> OperationResult<ReadOnlyQuantizedVectorStorage<S>> {
         let data_path = QuantizedVectors::get_data_path(path, config.storage_type);
@@ -256,7 +250,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         let chunked = || QuantizedChunkedStorageRead::<S>::open(fs, &data_path, size);
 
         let storage =
-            match Self::placed_storage_kind(config, on_disk_vector_storage, memory_placement)? {
+            match Self::placed_storage_kind(config, cold_vector_storage, memory_placement)? {
                 QuantizedStorageKind::ScalarRam => ReadOnlyQuantizedVectorStorage::ScalarRam(
                     EncodedVectorsU8::load(fs, ram()?, &meta_path)?,
                 ),
@@ -300,7 +294,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         path: &Path,
         config: &QuantizedVectorsConfig,
         multivector_config: &MultiVectorConfig,
-        on_disk_vector_storage: bool,
+        cold_vector_storage: bool,
         memory_placement: Memory,
     ) -> OperationResult<ReadOnlyQuantizedVectorStorage<S>> {
         let data_path = QuantizedVectors::get_data_path(path, config.storage_type);
@@ -319,7 +313,7 @@ impl<S: UniversalRead> ReadOnlyQuantizedVectors<S> {
         let chunked_offsets = || MultivectorOffsetsStorageChunkedRead::<S>::open(fs, &offsets_path);
 
         let storage =
-            match Self::placed_storage_kind(config, on_disk_vector_storage, memory_placement)? {
+            match Self::placed_storage_kind(config, cold_vector_storage, memory_placement)? {
                 QuantizedStorageKind::ScalarRam => {
                     let inner = EncodedVectorsU8::load(fs, ram()?, &meta_path)?;
                     ReadOnlyQuantizedVectorStorage::ScalarRamMulti(

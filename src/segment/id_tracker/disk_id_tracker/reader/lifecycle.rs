@@ -3,14 +3,13 @@
 use std::io::Cursor;
 use std::path::Path;
 
+use byteorder::{LittleEndian, ReadBytesExt};
 use crate::common::generic_consts::Random;
 use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitmask::StoredBitmask;
 use crate::common::universal_io::{
-    CachedReadFs, OkNotFound, OpenOptions, Populate, ReadRange, UniversalRead,
-    UniversalReadFileOps, UniversalReadFs,
+    CachedReadFs, OkNotFound, OpenOptions, Populate, ReadRange, UniversalRead, UniversalReadFs,
 };
-use byteorder::{LittleEndian, ReadBytesExt};
 
 use super::DiskMappingReader;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
@@ -21,16 +20,34 @@ use crate::segment::id_tracker::disk_id_tracker::on_disk_format::{
 type Endian = LittleEndian;
 
 impl<S: UniversalRead> DiskMappingReader<S> {
-    fn open_options() -> OpenOptions {
+    /// Options for the `i2e`/`e2i` handles. A non-populating open still
+    /// prefetches the headers, which are read at open regardless.
+    fn open_options(populate: Populate) -> OpenOptions {
+        let populate = match populate {
+            Populate::Blocking | Populate::PreferBackground => populate,
+            Populate::Auto | Populate::No | Populate::Partial(_) => Populate::Partial(
+                ReadRange::new(0, size_of::<I2eHeader>().max(size_of::<E2iHeader>()) as u64),
+            ),
+        };
         OpenOptions {
             writeable: false,
             need_sequential: false,
-            populate: Populate::Partial(ReadRange::new(
-                0,
-                size_of::<I2eHeader>().max(size_of::<E2iHeader>()) as u64,
-            )),
+            populate,
             advice: AdviceSetting::Global,
         }
+    }
+
+    /// Options for the `i2e` handle: like [`Self::open_options`], but an
+    /// `Auto` populate preloads it whole, as search reads it per result.
+    fn i2e_open_options(populate: Populate) -> OpenOptions {
+        let populate = match populate {
+            Populate::Auto => Populate::PreferBackground,
+            Populate::No
+            | Populate::Blocking
+            | Populate::PreferBackground
+            | Populate::Partial(_) => populate,
+        };
+        Self::open_options(populate)
     }
 
     /// The `is_uuid` file is read whole at open, so it is populated eagerly,
@@ -46,21 +63,25 @@ impl<S: UniversalRead> DiskMappingReader<S> {
 
     /// Schedule background prefetch of every file [`try_open`](Self::try_open)
     /// will open. Returns `false` (nothing scheduled) when the mapping is not
-    /// in the on-disk format.
+    /// in the on-disk format. `populate` is the mapping placement, see
+    /// [`open`](Self::open).
     pub fn try_preopen(
         fs: &impl CachedReadFs<File = S>,
         segment_path: &Path,
+        populate: Populate,
     ) -> OperationResult<bool> {
         let i2e_path = i2e_path(segment_path);
-        if !UniversalReadFileOps::exists(fs, &i2e_path)? {
+        if !UniversalReadFs::exists(fs, &i2e_path)? {
             return Ok(false);
         }
 
-        let options = Self::open_options();
-
-        fs.schedule_prefetch(&i2e_path, Some(options), None)?;
-        fs.schedule_prefetch(&e2i_path(segment_path), Some(options), None)?;
-        fs.schedule_prefetch(
+        fs.schedule_open(&i2e_path, Some(Self::i2e_open_options(populate)), None);
+        fs.schedule_open(
+            &e2i_path(segment_path),
+            Some(Self::open_options(populate)),
+            None,
+        );
+        fs.schedule_open(
             &is_uuid_path(segment_path),
             Some(OpenOptions {
                 // Prefetch must not stall on population; only the consuming
@@ -69,18 +90,25 @@ impl<S: UniversalRead> DiskMappingReader<S> {
                 ..Self::is_uuid_open_options()
             }),
             None,
-        )?;
+        );
 
         Ok(true)
     }
 
     /// Open the reader, loading only headers, the sparse index, and the
-    /// `is_uuid` bitmap into RAM; no per-point mapping data is read.
+    /// `is_uuid` bitmap into RAM; no per-point mapping data is read. A
+    /// populating `populate` additionally primes the page cache with the
+    /// mapping files, which otherwise are paged in on demand; `Auto` primes
+    /// only `i2e`, the direction search reads.
     ///
     /// Errors if the segment is not in the on-disk format (`i2e` absent). Use
     /// [`try_open`](Self::try_open) to probe without erroring.
-    pub fn open(fs: &impl UniversalReadFs<File = S>, segment_path: &Path) -> OperationResult<Self> {
-        Self::try_open(fs, segment_path)?.ok_or_else(|| {
+    pub fn open(
+        fs: &impl UniversalReadFs<File = S>,
+        segment_path: &Path,
+        populate: Populate,
+    ) -> OperationResult<Self> {
+        Self::try_open(fs, segment_path, populate)?.ok_or_else(|| {
             OperationError::service_error(format!(
                 "on-disk id tracker mapping ({}) not found",
                 i2e_path(segment_path).display(),
@@ -95,11 +123,14 @@ impl<S: UniversalRead> DiskMappingReader<S> {
     pub fn try_open(
         fs: &impl UniversalReadFs<File = S>,
         segment_path: &Path,
+        populate: Populate,
     ) -> OperationResult<Option<Self>> {
-        let options = Self::open_options();
-
         let Some(i2e) = fs
-            .open(i2e_path(segment_path), options, Default::default())
+            .open(
+                i2e_path(segment_path),
+                Self::i2e_open_options(populate),
+                Default::default(),
+            )
             .ok_not_found()?
         else {
             return Ok(None);
@@ -107,7 +138,11 @@ impl<S: UniversalRead> DiskMappingReader<S> {
         let i2e_header_bytes = i2e.read::<_, u8>(ReadRange::new(0, I2E_HEADER_SIZE), Random)?;
         let i2e_header = I2eHeader::parse(i2e_header_bytes.as_ref())?;
 
-        let e2i = fs.open(e2i_path(segment_path), options, Default::default())?;
+        let e2i = fs.open(
+            e2i_path(segment_path),
+            Self::open_options(populate),
+            Default::default(),
+        )?;
         let e2i_header_bytes = e2i.read::<_, u8>(ReadRange::new(0, E2I_HEADER_SIZE), Random)?;
         let e2i_header = E2iHeader::parse(e2i_header_bytes.as_ref())?;
 

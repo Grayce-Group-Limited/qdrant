@@ -1,13 +1,13 @@
 //! Point upserts: plain, conditional and raw.
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::types::DeferredBehavior;
+use std::num::NonZeroUsize;
+
+use ahash::AHashMap;
+use parking_lot::RwLockWriteGuard;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::entry::entry_point::SegmentEntry;
 use crate::segment::types::{Filter, Payload, PointIdType, SeqNumberType, VectorNameBuf};
-use ahash::AHashMap;
-use parking_lot::RwLockWriteGuard;
 use smallvec::SmallVec;
 
 use crate::shard::operations::point_ops::{
@@ -29,25 +29,35 @@ pub fn upsert_points<'a, T>(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
     points: T,
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize>
 where
     T: IntoIterator<Item = &'a PointStructPersisted>,
 {
-    upsert_points_impl(segments, op_num, points, hw_counter)
+    upsert_points_impl(segments, op_num, points, max_segment_size_bytes)
 }
 
 /// Same as [`upsert_points`], but for points carrying raw vector bytes verbatim.
-pub fn upsert_points_raw<'a, T>(
+pub fn upsert_points_raw(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
-    points: T,
-    hw_counter: &HardwareCounterCell,
-) -> OperationResult<usize>
-where
-    T: IntoIterator<Item = &'a PointStructRawPersisted>,
-{
-    upsert_points_impl(segments, op_num, points, hw_counter)
+    points: &[PointStructRawPersisted],
+    max_segment_size_bytes: Option<NonZeroUsize>,
+) -> OperationResult<usize> {
+    ensure_payloads_decoded(points)?;
+    upsert_points_impl(segments, op_num, points, max_segment_size_bytes)
+}
+
+/// Applying a point writes [`PointStructRawPersisted::payload`], so one still holding a
+/// blob would be stored with no payload at all. Blobs are decoded where the operation is
+/// unpacked (`process_point_operation`); this refuses a point that skipped that.
+pub(super) fn ensure_payloads_decoded(points: &[PointStructRawPersisted]) -> OperationResult<()> {
+    if points.iter().any(|point| point.payload_raw.is_some()) {
+        return Err(OperationError::service_error(
+            "Raw point reached the apply path with an undecoded payload blob",
+        ));
+    }
+    Ok(())
 }
 
 /// Drop from `points_op` every point that the conditional-upsert
@@ -62,7 +72,6 @@ pub(crate) fn retain_conditional_upsert_points(
     points_op: &mut PointInsertOperationsInternal,
     condition: Filter,
     update_mode: Option<UpdateMode>,
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<()> {
     let point_ids = points_op.point_ids();
     let update_mode = update_mode.unwrap_or_default();
@@ -70,8 +79,7 @@ pub(crate) fn retain_conditional_upsert_points(
     match update_mode {
         UpdateMode::Upsert => {
             // Default behavior: insert new points, update existing points that match the condition
-            let points_to_exclude =
-                select_excluded_by_filter_ids(segments, point_ids, condition, hw_counter)?;
+            let points_to_exclude = select_excluded_by_filter_ids(segments, point_ids, condition)?;
             points_op.retain_point_ids(|idx| !points_to_exclude.contains(idx));
         }
         UpdateMode::InsertOnly => {
@@ -82,7 +90,7 @@ pub(crate) fn retain_conditional_upsert_points(
         UpdateMode::UpdateOnly => {
             // Only update existing points that match the condition, don't insert new points
             let points_to_exclude =
-                select_excluded_by_filter_ids(segments, point_ids.clone(), condition, hw_counter)?;
+                select_excluded_by_filter_ids(segments, point_ids.clone(), condition)?;
             let existing_points = segments.select_existing_points(point_ids);
             // Keep only points that exist AND are not excluded by the condition
             points_op.retain_point_ids(|idx| {
@@ -98,7 +106,7 @@ pub fn conditional_upsert(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
     operation: ConditionalInsertOperationInternal,
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize> {
     let ConditionalInsertOperationInternal {
         mut points_op,
@@ -106,10 +114,10 @@ pub fn conditional_upsert(
         update_mode,
     } = operation;
 
-    retain_conditional_upsert_points(segments, &mut points_op, condition, update_mode, hw_counter)?;
+    retain_conditional_upsert_points(segments, &mut points_op, condition, update_mode)?;
 
     let points = points_op.into_point_vec();
-    let upserted_points = upsert_points(segments, op_num, points.iter(), hw_counter)?;
+    let upserted_points = upsert_points(segments, op_num, points.iter(), max_segment_size_bytes)?;
 
     if upserted_points == 0 {
         // In case we didn't hit any points, we suggest this op_num to the segment-holder to make WAL acknowledge this operation.
@@ -126,7 +134,14 @@ pub fn conditional_upsert(
 pub(super) trait PointToUpsert {
     fn id(&self) -> PointIdType;
 
-    /// Upsert in place into a writable segment: vectors plus full payload.
+    /// The parts of the whole point this upsert writes.
+    fn parts(&self) -> PointParts<'_>;
+
+    /// Upsert into a writable segment, as one segment operation.
+    ///
+    /// One operation and not an upsert followed by a payload step: on an
+    /// append-only segment every step clones the point to a fresh slot, so a
+    /// second step is a second slot.
     ///
     /// Returns
     /// - Ok(true) if the operation was successful and point replaced existing value
@@ -136,24 +151,50 @@ pub(super) trait PointToUpsert {
         &self,
         segment: &mut RwLockWriteGuard<dyn SegmentEntry>,
         op_num: SeqNumberType,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<bool>;
+    ) -> OperationResult<bool> {
+        let PointParts {
+            raw_vectors,
+            updated_vectors,
+            payload,
+        } = self.parts();
 
-    /// This function should transform components of the CoW Record according to
-    /// current update operation.
-    ///
-    /// - `raw_vectors`: vectors in storage-native (byte) form; pre-filled with
-    ///   the existing vectors
-    /// - `updated_vectors`: newly modified vectors in decoded form should go here.
-    ///   Takes priority over `raw_vectors` in case of conflict.
-    /// - `payload`: mutate payload of the point; whatever it holds on return
-    ///   is what gets stored
+        let empty = Payload::default();
+        segment.upsert_moved_point(
+            op_num,
+            self.id(),
+            raw_vectors,
+            updated_vectors,
+            payload.unwrap_or(&empty),
+        )
+    }
+
+    /// Adapter for the copy-on-write move callback, which hands over buffers
+    /// pre-filled with the point's existing data. An upsert replaces the
+    /// whole point, so the pre-filled content is discarded.
     fn write_moved<'op>(
         &'op self,
         raw_vectors: &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
         updated_vectors: &mut NamedVectors<'op>,
         payload: &mut Payload,
-    );
+    ) {
+        let parts = self.parts();
+
+        raw_vectors.clear();
+        raw_vectors.extend(parts.raw_vectors.iter().cloned());
+        *updated_vectors = parts.updated_vectors;
+        *payload = parts.payload.cloned().unwrap_or_default();
+    }
+}
+
+/// The parts of a whole point, as one upsert writes them.
+pub(super) struct PointParts<'a> {
+    /// Vectors in storage-native bytes; `updated_vectors` overrides them by
+    /// name.
+    raw_vectors: &'a [(VectorNameBuf, Vec<u8>)],
+    /// Vectors supplied decoded.
+    updated_vectors: NamedVectors<'a>,
+    /// The point's full payload; `None` stores none.
+    payload: Option<&'a Payload>,
 }
 
 /// Checks point id in each segment, update point if found.
@@ -163,7 +204,7 @@ pub(super) fn upsert_points_impl<'a, P>(
     segments: &SegmentHolder,
     op_num: SeqNumberType,
     points: impl IntoIterator<Item = &'a P>,
-    hw_counter: &HardwareCounterCell,
+    max_segment_size_bytes: Option<NonZeroUsize>,
 ) -> OperationResult<usize>
 where
     P: PointToUpsert + 'a,
@@ -178,11 +219,11 @@ where
         let updated_points = segments.apply_points_with_conditional_move(
             op_num,
             ids_chunk,
-            |id, write_segment| points_map[&id].upsert_into(write_segment, op_num, hw_counter),
+            |id, write_segment| points_map[&id].upsert_into(write_segment, op_num),
             |id, raw_vectors, updated_vectors, old_payload| {
                 points_map[&id].write_moved(raw_vectors, updated_vectors, old_payload)
             },
-            hw_counter,
+            max_segment_size_bytes,
         )?;
 
         res += updated_points.len();
@@ -203,11 +244,7 @@ where
             let segment_arc = default_write_segment.get();
             let mut write_segment = segment_arc.write();
             for point_id in new_point_ids {
-                res += usize::from(points_map[&point_id].upsert_into(
-                    &mut write_segment,
-                    op_num,
-                    hw_counter,
-                )?);
+                res += usize::from(points_map[&point_id].upsert_into(&mut write_segment, op_num)?);
             }
             RwLockWriteGuard::unlock_fair(write_segment);
         };
@@ -221,27 +258,12 @@ impl PointToUpsert for PointStructPersisted {
         self.id
     }
 
-    fn upsert_into(
-        &self,
-        segment: &mut RwLockWriteGuard<dyn SegmentEntry>,
-        op_num: SeqNumberType,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<bool> {
-        let mut res = segment.upsert_point(op_num, self.id, self.get_vectors(), hw_counter)?;
-        res &=
-            set_full_or_clear_payload(segment, op_num, self.id, self.payload.as_ref(), hw_counter)?;
-        Ok(res)
-    }
-
-    fn write_moved<'op>(
-        &'op self,
-        raw_vectors: &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
-        updated_vectors: &mut NamedVectors<'op>,
-        payload: &mut Payload,
-    ) {
-        raw_vectors.clear();
-        *updated_vectors = self.get_vectors();
-        *payload = self.payload.clone().unwrap_or_default();
+    fn parts(&self) -> PointParts<'_> {
+        PointParts {
+            raw_vectors: &[],
+            updated_vectors: self.get_vectors(),
+            payload: self.payload.as_ref(),
+        }
     }
 }
 
@@ -250,49 +272,12 @@ impl PointToUpsert for PointStructRawPersisted {
         self.id
     }
 
-    fn upsert_into(
-        &self,
-        segment: &mut RwLockWriteGuard<dyn SegmentEntry>,
-        op_num: SeqNumberType,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<bool> {
-        let mut res = segment.upsert_point_raw(op_num, self.id, &self.vectors, hw_counter)?;
-        res &=
-            set_full_or_clear_payload(segment, op_num, self.id, self.payload.as_ref(), hw_counter)?;
-        Ok(res)
+    fn parts(&self) -> PointParts<'_> {
+        PointParts {
+            // The incoming bytes travel verbatim.
+            raw_vectors: &self.vectors,
+            updated_vectors: NamedVectors::default(),
+            payload: self.payload.as_ref(),
+        }
     }
-
-    fn write_moved<'op>(
-        &'op self,
-        raw_vectors: &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
-        _updated_vectors: &mut NamedVectors<'op>,
-        payload: &mut Payload,
-    ) {
-        // Carry the incoming bytes verbatim.
-        raw_vectors.clear();
-        raw_vectors.extend(self.vectors.iter().cloned());
-        *payload = self.payload.clone().unwrap_or_default();
-    }
-}
-
-/// Set the given full payload on the point, or clear the stored payload if `None`.
-///
-/// Finishes a whole-point upsert; the point itself must have just been written.
-fn set_full_or_clear_payload(
-    segment: &mut RwLockWriteGuard<dyn SegmentEntry>,
-    op_num: SeqNumberType,
-    point_id: PointIdType,
-    payload: Option<&Payload>,
-    hw_counter: &HardwareCounterCell,
-) -> OperationResult<bool> {
-    let res = if let Some(full_payload) = payload {
-        segment.set_full_payload(op_num, point_id, full_payload, hw_counter)?
-    } else {
-        segment.clear_payload(op_num, point_id, hw_counter)?
-    };
-    debug_assert!(
-        segment.has_point(point_id, DeferredBehavior::WithDeferred),
-        "the point {point_id} should be present immediately after the upsert"
-    );
-    Ok(res)
 }

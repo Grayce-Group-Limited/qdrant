@@ -2,12 +2,12 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use itertools::Itertools;
+use parking_lot::Mutex;
 use crate::segment::common::operation_time_statistics::OperationDurationsAggregator;
 use crate::segment::entry::ReadSegmentEntry;
 use crate::segment::index::sparse_index::sparse_index_config::SparseIndexType;
 use crate::segment::types::{HnswConfig, HnswGlobalConfig, Indexes, Memory, VectorName};
-use itertools::Itertools;
-use parking_lot::Mutex;
 
 use super::config::SegmentOptimizerConfig;
 use super::segment_optimizer::{OptimizationPlanner, SegmentOptimizer};
@@ -51,7 +51,7 @@ impl ConfigMismatchOptimizer {
     /// Memory placement the current configuration requests for original vectors, if configured
     fn requested_vectors_memory(&self, vector_name: &VectorName) -> Option<Memory> {
         self.segment_optimizer_config
-            .dense_vector
+            .dense_vectors
             .get(vector_name)
             .and_then(|cfg| cfg.memory_placement())
     }
@@ -60,7 +60,7 @@ impl ConfigMismatchOptimizer {
     /// if configured
     fn requested_sparse_index_memory(&self, vector_name: &VectorName) -> Option<Memory> {
         self.segment_optimizer_config
-            .sparse_vector
+            .sparse_vectors
             .get(vector_name)
             .and_then(|cfg| cfg.memory_placement())
     }
@@ -68,13 +68,19 @@ impl ConfigMismatchOptimizer {
     fn has_config_mismatch(&self, segment: &dyn ReadSegmentEntry) -> bool {
         let segment_config = segment.config();
 
-        if self
-            .segment_optimizer_config
-            .payload_storage_type
-            .is_on_disk()
-            != segment_config.payload_storage_type.is_on_disk()
+        if self.segment_optimizer_config.payload_storage_type.is_cold()
+            != segment_config.payload_storage_type.is_cold()
         {
             return true; // Optimize segment due to payload storage mismatch
+        }
+
+        // Appendable segments always use the mutable tracker; the placement only applies once
+        // they are indexed, which happens with the current configuration anyway.
+        if let Some(required_memory) = self.segment_optimizer_config.id_tracker_memory
+            && !segment_config.is_appendable()
+            && required_memory != segment_config.id_tracker_memory_placement()
+        {
+            return true; // Optimize segment due to id tracker placement mismatch
         }
 
         // Determine whether dense data in segment has mismatch
@@ -90,7 +96,7 @@ impl ConfigMismatchOptimizer {
                             // Select segment if we have an HNSW mismatch that requires rebuild
                             let target_hnsw = self
                                 .segment_optimizer_config
-                                .dense_vector
+                                .dense_vectors
                                 .get(vector_name)
                                 .map(|cfg| cfg.hnsw_config)
                                 .unwrap_or(self.global_hnsw_config);
@@ -100,9 +106,9 @@ impl ConfigMismatchOptimizer {
                         }
                     }
 
-                    if !vector_data.storage_type.is_empty()
-                        && let Some(required_memory) = self.requested_vectors_memory(vector_name)
-                        && required_memory.is_on_disk() != vector_data.storage_type.is_on_disk()
+                    if let Some(required_memory) = self.requested_vectors_memory(vector_name)
+                        && let Some(memory) = vector_data.storage_type.memory()
+                        && required_memory.is_cold() != memory.is_cold()
                     {
                         return true;
                     }
@@ -110,7 +116,7 @@ impl ConfigMismatchOptimizer {
                     // Check quantization mismatch
                     let target_quantization = self
                         .segment_optimizer_config
-                        .dense_vector
+                        .dense_vectors
                         .get(vector_name)
                         .and_then(|cfg| cfg.quantization_config.as_ref());
 

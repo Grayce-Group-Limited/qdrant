@@ -14,10 +14,12 @@ use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::common::stable_hash::StableHash;
-use crate::common::types::{PointOffsetType, ScoreType};
 use ahash::AHashSet;
 use bytemuck::{Pod, Zeroable};
+use chrono::SubsecRound as _;
+use crate::common::raw_bytes_serde;
+use crate::common::stable_hash::StableHash;
+use crate::common::types::{PointOffsetType, ScoreType};
 use ecow::EcoString;
 use fnv::FnvBuildHasher;
 use geo::{Contains, Coord, Distance as GeoDistance, Haversine, LineString, Point, Polygon};
@@ -47,11 +49,9 @@ use crate::segment::data_types::tiny_map::TinyMap;
 use crate::segment::data_types::vectors::{DenseVector, VectorStructInternal};
 use crate::segment::index::field_index::CardinalityEstimation;
 use crate::segment::index::sparse_index::sparse_index_config::SparseIndexConfig;
-use crate::segment::json_path::JsonPath;
+use crate::segment::json_path::{JsonPath, JsonPathItem};
 use crate::segment::spaces::metric::{Metric, MetricPostProcessing};
-use crate::segment::spaces::simple::{
-    CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric,
-};
+use crate::segment::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
 use crate::segment::types::utils::unordered_hash_unique;
 use crate::segment::utils::maybe_arc::MaybeArc;
 
@@ -75,6 +75,10 @@ pub type VectorName = str;
 pub type VectorNameBuf = String;
 
 /// Wraps `DateTime<Utc>` to allow more flexible deserialization
+///
+/// Qdrant supports datetimes with microsecond precision. Constructing through [`From`],
+/// [`FromStr`] or deserialization truncates anything below a microsecond, so that filtering
+/// gives the same result with and without a payload index.
 #[derive(Clone, Copy, Serialize, JsonSchema, Debug, PartialEq, Eq, PartialOrd, Hash)]
 #[serde(transparent)]
 pub struct DateTimeWrapper(pub chrono::DateTime<chrono::Utc>);
@@ -157,8 +161,9 @@ impl Display for DateTimePayloadType {
 }
 
 impl From<chrono::DateTime<chrono::Utc>> for DateTimePayloadType {
+    /// Truncates to microseconds, matching [`DateTimeWrapper::timestamp`]
     fn from(dt: chrono::DateTime<chrono::Utc>) -> Self {
-        DateTimeWrapper(dt)
+        DateTimeWrapper(dt.trunc_subsecs(6))
     }
 }
 
@@ -301,6 +306,7 @@ impl From<CompactExtendedPointId> for ExtendedPointId {
     Deserialize,
     Serialize,
     JsonSchema,
+    
     Clone,
     Copy,
     FromPrimitive,
@@ -409,6 +415,25 @@ pub struct ScoredPoint {
     pub shard_key: Option<ShardKey>,
     /// Order-by value
     pub order_value: Option<OrderValue>,
+    /// Where the segment that scored this point holds it, if a search of
+    /// this process found it there.
+    pub location: Option<ScoredPointLocation>,
+}
+
+/// Where a segment holds a point its search returned: valid only in the
+/// process that searched it, for reading the point back by offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoredPointLocation {
+    pub segment: Uuid,
+    pub offset: PointOffsetType,
+}
+
+/// A point to read from a segment by its offset, expected there at `version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointAtOffset {
+    pub id: PointIdType,
+    pub offset: PointOffsetType,
+    pub version: SeqNumberType,
 }
 
 impl Eq for ScoredPoint {}
@@ -438,7 +463,7 @@ impl PartialEq for ScoredPoint {
 }
 
 /// Type of segment
-#[derive(Debug, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, JsonSchema,  Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SegmentType {
     // There are no index built for the segment, all operations are available
@@ -450,7 +475,7 @@ pub enum SegmentType {
 }
 
 /// Display payload field type & index information
-#[derive(Debug, Serialize, JsonSchema, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, JsonSchema,  Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct PayloadIndexInfo {
     pub data_type: PayloadSchemaType,
@@ -487,7 +512,7 @@ impl PayloadIndexInfo {
 /// * `Mmap` - Reads are served by the page cache through a memory mapping.
 ///
 /// * `IoUring` - Reads are submitted to the kernel with io_uring.
-#[derive(Debug, Serialize, Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema,  Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum IoBackend {
     // Reads are served by the page cache through a memory mapping.
@@ -504,6 +529,7 @@ impl IoBackend {
             crate::common::universal_io::UniversalKind::IoUring => Some(Self::IoUring),
             crate::common::universal_io::UniversalKind::DiskCache
             | crate::common::universal_io::UniversalKind::SimpleDiskCache
+            | crate::common::universal_io::UniversalKind::CachedBlob
             | crate::common::universal_io::UniversalKind::S3
             | crate::common::universal_io::UniversalKind::Gcs
             | crate::common::universal_io::UniversalKind::Azure
@@ -512,7 +538,7 @@ impl IoBackend {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, JsonSchema,  Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct VectorDataInfo {
     pub num_vectors: usize,
@@ -521,11 +547,12 @@ pub struct VectorDataInfo {
     /// Universal I/O backend that this vector storage reads files with. Absent if vector storage
     /// does not support configurable backends or only supports a single backend type.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub io_backend: Option<IoBackend>,
 }
 
 /// Aggregated information about segment
-#[derive(Debug, Serialize, JsonSchema, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, JsonSchema,  Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct SegmentInfo {
     pub uuid: Uuid,
@@ -549,10 +576,12 @@ pub struct SegmentInfo {
     /// Universal I/O backend that payload storage reads files with. Absent if payload storage
     /// does not support configurable backends or only supports a single backend type.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub payload_storage_io_backend: Option<IoBackend>,
     /// Internal ID from which points are deferred (hidden from reads).
     /// Only set for appendable segments.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub deferred_internal_id: Option<PointOffsetType>,
 }
 
@@ -678,22 +707,24 @@ pub struct SearchParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acorn: Option<AcornSearchParams>,
 
-    /// Which population sparse vector IDF statistics are computed over.
+    /// Which population IDF statistics are computed over.
     /// By default (or with explicit `"global"`) statistics are collection-wide.
-    /// Only applicable to sparse vectors with the IDF modifier enabled.
+    /// Only applicable to sparse vectors with the IDF modifier enabled, and to
+    /// BM25 over a text index.
     #[serde(default)]
     #[validate(nested)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idf: Option<IdfParams>,
 }
 
-/// Population over which sparse vector IDF statistics are computed for scoring —
-/// the *IDF corpus*.
+/// Population over which IDF statistics are computed for scoring — the *IDF
+/// corpus*.
 ///
 /// - `"global"` — collection-wide statistics, same as omitting the parameter.
 /// - `{ "corpus": <filter> }` — document count and per-term document frequencies
-///   are computed over the points matching the corpus filter only. The corpus is
-///   independent of the retrieval filter and is usually broader than it.
+///   (and, for BM25 over a text index, the average document length) are computed
+///   over the points matching the corpus filter only. The corpus is independent
+///   of the retrieval filter and is usually broader than it.
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum IdfParams {
@@ -775,7 +806,7 @@ fn validate_dense_vector_memory(memory: &Memory) -> Result<(), ValidationError> 
 }
 
 /// Vector index configuration
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "type", content = "options")]
 pub enum Indexes {
@@ -795,20 +826,25 @@ impl Indexes {
         }
     }
 
-    pub fn is_on_disk(&self) -> bool {
+    pub fn is_cold(&self) -> bool {
         match self {
             Indexes::Plain {} => false,
-            Indexes::Hnsw(config) => config.memory_placement().is_on_disk(),
+            Indexes::Hnsw(config) => config.memory_placement().is_cold(),
         }
     }
 }
 
 /// Config of HNSW index
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate)]
+#[derive(
+    Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize, JsonSchema, Validate, 
+)]
 #[serde(rename_all = "snake_case")]
 
 pub struct HnswConfig {
     /// Number of edges per node in the index graph. Larger the value - more accurate the search, more space required.
+    /// Set to 0 to disable the main HNSW graph. Additional payload-aware links
+    /// may still be built when the effective payload M is positive (see payload_m).
+    /// This setting alone does not guarantee exact search.
     pub m: usize,
     /// Number of neighbours to consider during the index building. Larger the value - more accurate the search, more time required to build index.
     #[validate(range(min = 4))]
@@ -836,7 +872,9 @@ pub struct HnswConfig {
     /// set. Default: `cached` (`cold` if `on_disk` is set to true).
     #[serde(default, skip_serializing_if = "Option::is_none")] // Better backward compatibility
     pub memory: Option<Memory>,
-    /// Custom M param for hnsw graph built for payload index. If not set, default M will be used.
+    /// Number of additional payload-aware links per node. If unset, the value of m is used.
+    /// An effective value of 0 disables these additional links. A positive value allows
+    /// them for indexed payload fields with HNSW enabled, even when m is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")] // Better backward compatibility
     pub payload_m: Option<usize>,
     /// Store copies of original and quantized vectors within the HNSW index file. Default: false.
@@ -889,7 +927,7 @@ impl HnswConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Validate, Clone)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Validate,  Clone)]
 #[serde(rename_all = "snake_case", default)]
 
 pub struct HnswGlobalConfig {
@@ -1080,6 +1118,7 @@ pub enum TurboQuantBitSize {
     Bits2,
     #[default]
     Bits4,
+    Bits8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize, JsonSchema, Validate)]
@@ -1113,7 +1152,7 @@ pub struct TurboQuantization {
     pub turbo: TurboQuantQuantizationConfig,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize, JsonSchema, )]
 #[serde(untagged, rename_all = "snake_case")]
 
 pub enum QuantizationConfig {
@@ -1182,7 +1221,9 @@ impl Validate for QuantizationConfig {
     }
 }
 
-#[derive(Default, Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Default, Debug, Deserialize, Serialize, JsonSchema,  Clone, Copy, PartialEq, Eq, Hash,
+)]
 #[serde(rename_all = "lowercase")]
 
 pub enum BinaryQuantizationQueryEncoding {
@@ -1227,17 +1268,18 @@ pub struct StrictModeSparseConfig {
     pub config: BTreeMap<VectorNameBuf, StrictModeSparse>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Default)]
 #[schemars(deny_unknown_fields)]
 pub struct StrictModeSparseConfigOutput {
     #[serde(flatten)]
     pub config: BTreeMap<VectorNameBuf, StrictModeSparseOutput>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Default)]
 pub struct StrictModeSparseOutput {
     /// Max length of sparse vector
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_length: Option<usize>,
 }
 
@@ -1277,7 +1319,7 @@ pub struct StrictModeMultivectorConfig {
     pub config: BTreeMap<VectorNameBuf, StrictModeMultivector>,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Default)]
 #[schemars(deny_unknown_fields)]
 pub struct StrictModeMultivectorConfigOutput {
     #[serde(flatten)]
@@ -1297,10 +1339,11 @@ impl From<StrictModeMultivectorConfig> for StrictModeMultivectorConfigOutput {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Default)]
 pub struct StrictModeMultivectorOutput {
     /// Max number of vectors in a multivector
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_vectors: Option<usize>,
 }
 
@@ -1474,7 +1517,7 @@ impl Hash for StrictModeConfig {
 }
 
 // Version of the strict mode config we can present to the user
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Default)]
 pub struct StrictModeConfigOutput {
     // Global
     /// Whether strict mode is enabled for a collection or not.
@@ -1483,10 +1526,12 @@ pub struct StrictModeConfigOutput {
 
     /// Max allowed `limit` parameter for all APIs that don't have their own max limit.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_query_limit: Option<usize>,
 
     /// Max allowed `timeout` parameter.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_timeout: Option<usize>,
 
     /// Allow usage of unindexed fields in retrieval based (e.g. search) filters.
@@ -1500,6 +1545,7 @@ pub struct StrictModeConfigOutput {
     // Search
     /// Max HNSW value allowed in search parameters.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub search_max_hnsw_ef: Option<usize>,
 
     /// Whether exact search is allowed or not.
@@ -1508,41 +1554,51 @@ pub struct StrictModeConfigOutput {
 
     /// Max oversampling value allowed in search.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub search_max_oversampling: Option<f64>,
 
     /// Max batchsize when upserting
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub upsert_max_batchsize: Option<usize>,
     /// Max batchsize when searching
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub search_max_batchsize: Option<usize>,
 
     /// Max size of a collections vector storage in bytes, ignoring replicas.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_collection_vector_size_bytes: Option<usize>,
 
     /// Max number of read operations per minute per replica
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub read_rate_limit: Option<usize>,
 
     /// Max number of write operations per minute per replica
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub write_rate_limit: Option<usize>,
 
     /// Max size of a collections payload storage in bytes
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_collection_payload_size_bytes: Option<usize>,
 
     /// Max number of points estimated in a collection
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_points_count: Option<usize>,
 
     /// Max conditions a filter can have.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub filter_max_conditions: Option<usize>,
 
     /// Max size of a condition, eg. items in `MatchAny`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub condition_max_size: Option<usize>,
 
     /// Multivector configuration
@@ -1563,6 +1619,7 @@ pub struct StrictModeConfigOutput {
         note = "memory is node-wide: use the global quota config instead. Removal planned for 1.21"
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
+    
     pub max_resident_memory_percent: Option<u8>,
 }
 
@@ -1642,7 +1699,7 @@ impl Default for Indexes {
 }
 
 /// Type of payload storage
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Copy, Clone, PartialEq, Eq)]
+#[derive( Debug, Deserialize, Serialize, JsonSchema, Copy, Clone, PartialEq, Eq)]
 #[serde(tag = "type", content = "options", rename_all = "snake_case")]
 pub enum PayloadStorageType {
     // Store payload on disk and in memory, read from memory if possible
@@ -1661,7 +1718,7 @@ impl Default for PayloadStorageType {
 
 impl PayloadStorageType {
     /// Convert user-facing `on_disk_payload` (true = store on disk) to storage type.
-    /// Returns `Mmap` or `InRamMmap`; for RocksDB-backed variants use collection config.
+    /// Returns `Mmap` or `InRamMmap`.
     pub fn from_on_disk_payload(on_disk: bool) -> Self {
         if on_disk { Self::Mmap } else { Self::InRamMmap }
     }
@@ -1685,7 +1742,7 @@ impl PayloadStorageType {
         }
     }
 
-    pub fn is_on_disk(&self) -> bool {
+    pub fn is_cold(&self) -> bool {
         match self {
             PayloadStorageType::Mmap => true,
             PayloadStorageType::InRamMmap => false,
@@ -1693,19 +1750,53 @@ impl PayloadStorageType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, )]
 #[serde(rename_all = "snake_case")]
 pub struct SegmentConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vector_name_map")]
     pub vector_data: HashMap<VectorNameBuf, VectorDataConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vector_name_map")]
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub sparse_vector_data: HashMap<VectorNameBuf, SparseVectorDataConfig>,
     /// Defines payload storage type
     pub payload_storage_type: PayloadStorageType,
+    /// Memory placement of the id tracker in non-appendable segments. Unset means the deployment
+    /// default: `cold` in serverless-compatible mode, `pinned` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_tracker_memory: Option<Memory>,
+}
+
+/// Reject vector names that would escape the segment directory, see
+/// [`crate::segment_constructor::check_vector_name_path`]. Covers every reader of `segment.json`.
+fn deserialize_vector_name_map<'de, D, V>(
+    deserializer: D,
+) -> Result<HashMap<VectorNameBuf, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    let map = HashMap::<VectorNameBuf, V>::deserialize(deserializer)?;
+    for name in map.keys() {
+        crate::segment::segment_constructor::check_vector_name_path(name)
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(map)
 }
 
 impl SegmentConfig {
+    /// Effective memory placement of the id tracker in a non-appendable segment: the configured
+    /// one, otherwise the deployment default (`cold`, i.e. the disk-resident tracker, in
+    /// serverless-compatible mode; `pinned`, i.e. the in-RAM immutable tracker, otherwise).
+    pub fn id_tracker_memory_placement(&self) -> Memory {
+        self.id_tracker_memory.unwrap_or_else(|| {
+            if crate::common::flags::feature_flags().serverless_compatible() {
+                Memory::Cold
+            } else {
+                Memory::Pinned
+            }
+        })
+    }
+
     /// Helper to get vector specific quantization config.
     ///
     /// This grabs the quantization config for the given vector name if it exists.
@@ -1730,13 +1821,11 @@ impl SegmentConfig {
 
     /// Check if any vector storage is on-disk
     pub fn is_any_on_disk(&self) -> bool {
-        self.vector_data
-            .values()
-            .any(|config| config.storage_type.is_on_disk())
+        self.vector_data.values().any(|config| config.is_cold())
             || self
                 .sparse_vector_data
                 .values()
-                .any(|config| config.index.index_type.is_on_disk())
+                .any(|config| config.index.index_type.is_mmap())
     }
 
     pub fn is_appendable(&self) -> bool {
@@ -1764,6 +1853,7 @@ impl SegmentConfig {
             vector_data: _,
             sparse_vector_data: _,
             payload_storage_type: _,
+            id_tracker_memory: _,
         } = self;
 
         check_vectors_map_compatible(
@@ -1830,7 +1920,10 @@ where
 /// * `Pinned` - Data is loaded in RAM and never evicted. First request is fast, but the component must
 ///   fit in RAM at all times. Recommended for frequently queried small components like
 ///   quantized vectors or primary indexes.
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Copy, Clone, Hash)]
+#[derive(
+    Debug, Deserialize, Serialize, JsonSchema,  Eq, PartialEq, Copy, Clone, Hash,
+)]
+#[cfg_attr(any(test, feature = "testing"), derive(exhaustive::Exhaustive))]
 #[serde(rename_all = "snake_case")]
 pub enum Memory {
     // Data is not pre-loaded from disk to RAM. Preferred for rarely queried components or
@@ -1859,14 +1952,6 @@ impl Memory {
     /// in-RAM data is fully materialized on heap and never evicted.
     pub fn from_on_disk_heap(on_disk: bool) -> Self {
         if on_disk { Self::Cold } else { Self::Pinned }
-    }
-
-    /// Whether this placement corresponds to `on_disk = true` in the legacy options.
-    pub fn is_on_disk(self) -> bool {
-        match self {
-            Self::Cold => true,
-            Self::Cached | Self::Pinned => false,
-        }
     }
 
     /// Whether data is left on disk and paged in on demand, rather than held in RAM. Reads of
@@ -1971,7 +2056,7 @@ impl Memory {
 }
 
 /// Storage types for vectors
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Copy, Clone)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Eq, PartialEq, Copy, Clone)]
 pub enum VectorStorageType {
     /// Storage in memory (RAM)
     ///
@@ -1987,16 +2072,12 @@ pub enum VectorStorageType {
     ChunkedMmap,
     /// Same as `ChunkedMmap`, but vectors are forced to be locked in RAM
     /// In this way we avoid cold requests to disk, but risk to run out of memory
-    ///
-    /// Designed as a replacement for `Memory`, which doesn't depend on RocksDB
     InRamChunkedMmap,
     /// Storage in a single mmap file, not appendable
     /// Pre-fetched into RAM on load
     InRamMmap,
-    /// Placeholder storage: contains no data, all vectors reported as deleted.
-    /// Used for newly created named vectors on immutable segments.
-    /// No files on disk, reconstructed from config on load.
-    Empty,
+    /// Vectors are inlined in the HNSW links file, not in a dedicated storage. Not appendable.
+    GraphInline,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2008,7 +2089,9 @@ impl Default for VectorStorageType {
 }
 
 /// Storage types for vectors
-#[derive(Default, Debug, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Copy, Clone, Hash)]
+#[derive(
+    Default, Debug, Deserialize, Serialize, JsonSchema,  Eq, PartialEq, Copy, Clone, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum VectorStorageDatatype {
     // Single-precision floating point
@@ -2020,9 +2103,15 @@ pub enum VectorStorageDatatype {
     Uint8,
     // TurboQuant 4-bit compressed storage
     Turbo4,
+    // TurboQuant 8-bit compressed storage
+    Turbo8,
+    // TurboQuant 16-bit compressed storage
+    Turbo16,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Copy, Clone, Hash)]
+#[derive(
+    Debug, Default, Deserialize, Serialize, JsonSchema,  Eq, PartialEq, Copy, Clone, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub struct MultiVectorConfig {
     /// How to compare multivector points
@@ -2045,7 +2134,9 @@ impl MultiVectorConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema, Eq, PartialEq, Copy, Clone, Hash)]
+#[derive(
+    Debug, Default, Deserialize, Serialize, JsonSchema,  Eq, PartialEq, Copy, Clone, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MultiVectorComparator {
     #[default]
@@ -2086,39 +2177,21 @@ impl VectorStorageType {
     }
 
     /// Memory placement this storage type provides.
-    pub fn memory(&self) -> Memory {
+    ///
+    /// `None` (for GraphInline) means no placement is applicable.
+    pub fn memory(&self) -> Option<Memory> {
         match self {
             // Legacy true-heap storage: pinned by construction
-            Self::Memory => Memory::Pinned,
-            Self::Mmap | Self::ChunkedMmap => Memory::Cold,
-            Self::InRamChunkedMmap | Self::InRamMmap => Memory::Cached,
-            // Empty storage has no data; report the safe placement, consistent with
-            // `is_on_disk`
-            Self::Empty => Memory::Cold,
+            Self::Memory => Some(Memory::Pinned),
+            Self::Mmap | Self::ChunkedMmap => Some(Memory::Cold),
+            Self::InRamChunkedMmap | Self::InRamMmap => Some(Memory::Cached),
+            Self::GraphInline => None,
         }
-    }
-
-    /// Whether this storage type is a mmap on disk
-    pub fn is_on_disk(&self) -> bool {
-        match self {
-            Self::Memory | Self::InRamChunkedMmap | Self::InRamMmap => false,
-            Self::Mmap | Self::ChunkedMmap => true,
-            // Empty storage has no actual data; report based on what the
-            // runtime EmptyDenseVectorStorage was configured with.
-            // This fallback returns true to be safe, but callers that need
-            // the real on-disk status should check the storage instance.
-            Self::Empty => true,
-        }
-    }
-
-    /// Whether this is a placeholder empty storage type
-    pub fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
     }
 }
 
 /// Config of single vector data storage
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, )]
 #[serde(rename_all = "snake_case")]
 pub struct VectorDataConfig {
     /// Size/dimensionality of the vectors used
@@ -2154,7 +2227,7 @@ impl VectorDataConfig {
             VectorStorageType::ChunkedMmap => true,
             VectorStorageType::InRamChunkedMmap => true,
             VectorStorageType::InRamMmap => false,
-            VectorStorageType::Empty => false,
+            VectorStorageType::GraphInline => false,
         };
         is_index_appendable && is_storage_appendable
     }
@@ -2211,32 +2284,79 @@ impl VectorDataConfig {
         }
         Ok(())
     }
+
+    /// Effective check: whether inline-storage should be used.
+    pub fn inline_vectors_in_graph(&self) -> bool {
+        self.check_inline_vectors() == Ok(true)
+    }
+
+    /// Whether inline-storage is configured AND should be used.
+    ///
+    /// - `Ok(true)`    - configured,     should be used.
+    /// - `Ok(false)`   - not configured, should not be used.
+    /// - `Err(reason)` - configured, but won't be used because of `reason`.
+    pub fn check_inline_vectors(&self) -> Result<bool, &'static str> {
+        let hnsw_config = match &self.index {
+            Indexes::Hnsw(hnsw_config) => hnsw_config,
+            Indexes::Plain {} => return Ok(false),
+        };
+        if !hnsw_config.inline_storage.unwrap_or_default() {
+            return Ok(false);
+        }
+        if self.multivector_config.is_some() {
+            return Err(
+                "The `hnsw_config.inline_storage` option is not compatible with multivectors. \
+                 This option will be ignored.",
+            );
+        }
+        if self.quantization_config.is_none() {
+            return Err(
+                "The `hnsw_config.inline_storage` option requires quantization to be enabled. \
+                 This option will be ignored.",
+            );
+        }
+        Ok(true)
+    }
+
+    pub fn storage_memory(&self) -> Memory {
+        match (self.storage_type.memory(), &self.index) {
+            (Some(memory), _) => memory,
+            (None, Indexes::Hnsw(hnsw_config)) => hnsw_config.memory_placement(),
+            // Invalid config: no graph to follow
+            (None, Indexes::Plain {}) => Memory::Cold,
+        }
+    }
+
+    pub fn is_cold(&self) -> bool {
+        self.storage_memory().is_cold()
+    }
 }
 
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize, JsonSchema, 
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SparseVectorStorageType {
     /// Storage in memory maps (gridstore storage)
     #[default]
     Mmap,
-    /// Placeholder storage: contains no data, all vectors reported as deleted.
-    /// Used for newly created sparse named vectors on immutable segments.
-    Empty,
 }
 
 impl SparseVectorStorageType {
-    /// Whether this storage type is a mmap on disk
-    pub fn is_on_disk(&self) -> bool {
+    /// Whether this storage type is left on disk, see [`Memory::is_cold`]
+    pub fn is_cold(&self) -> bool {
         match self {
-            // Both options are on disk, but we keep it explicit for the case if someone adds a new
-            // storage type in the future
-            Self::Mmap | Self::Empty => true,
+            // On disk; kept explicit for the case if someone adds a new storage
+            // type in the future.
+            Self::Mmap => true,
         }
     }
 }
 
 /// Config of single sparse vector data storage
-#[derive(Copy, Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Validate)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema, Validate, 
+)]
 #[serde(rename_all = "snake_case")]
 pub struct SparseVectorDataConfig {
     /// Sparse inverted index config
@@ -2567,7 +2687,9 @@ impl<'a> From<&'a Map<String, Value>> for OwnedPayloadRef<'a> {
 }
 
 /// All possible names of payload types
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, Copy, PartialEq, Hash, Eq, EnumIter)]
+#[derive(
+    Debug, Deserialize, Serialize, JsonSchema,  Clone, Copy, PartialEq, Hash, Eq, EnumIter,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PayloadSchemaType {
     Keyword,
@@ -2601,7 +2723,7 @@ impl PayloadSchemaType {
 }
 
 /// Payload type with parameters
-#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Hash, Eq)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema,  Clone, PartialEq, Hash, Eq)]
 #[serde(untagged, rename_all = "snake_case")]
 
 pub enum PayloadSchemaParams {
@@ -2647,8 +2769,8 @@ impl PayloadSchemaParams {
         }
     }
 
-    pub fn is_on_disk(&self) -> bool {
-        self.memory_placement().is_on_disk()
+    pub fn is_cold(&self) -> bool {
+        self.memory_placement().is_cold()
     }
 
     /// Effective memory placement of the field index, resolving the new `memory` parameter
@@ -2667,6 +2789,35 @@ impl PayloadSchemaParams {
             PayloadSchemaParams::Bool(i) => (i.memory, i.on_disk),
         };
         Memory::resolve(memory, on_disk.map(Memory::from_on_disk_heap)).unwrap_or(Memory::Pinned)
+    }
+
+    /// Path to the array whose elements this index treats as separate entries, if any.
+    ///
+    /// Stored as the array key, e.g. `offers[]`, see [`PayloadFieldSchema::normalized`].
+    pub fn nested(&self) -> Option<&JsonPath> {
+        match self {
+            PayloadSchemaParams::Keyword(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Integer(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Float(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Datetime(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Uuid(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Geo(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Bool(params) => params.nested.as_ref(),
+            PayloadSchemaParams::Text(params) => params.nested.as_ref(),
+        }
+    }
+
+    pub(crate) fn nested_mut(&mut self) -> &mut Option<JsonPath> {
+        match self {
+            PayloadSchemaParams::Keyword(params) => &mut params.nested,
+            PayloadSchemaParams::Integer(params) => &mut params.nested,
+            PayloadSchemaParams::Float(params) => &mut params.nested,
+            PayloadSchemaParams::Datetime(params) => &mut params.nested,
+            PayloadSchemaParams::Uuid(params) => &mut params.nested,
+            PayloadSchemaParams::Geo(params) => &mut params.nested,
+            PayloadSchemaParams::Bool(params) => &mut params.nested,
+            PayloadSchemaParams::Text(params) => &mut params.nested,
+        }
     }
 
     pub fn enable_hnsw(&self) -> bool {
@@ -2690,7 +2841,7 @@ impl Validate for PayloadSchemaParams {
             PayloadSchemaParams::Integer(integer_index_params) => integer_index_params.validate(),
             PayloadSchemaParams::Float(_) => Ok(()),
             PayloadSchemaParams::Geo(_) => Ok(()),
-            PayloadSchemaParams::Text(_) => Ok(()),
+            PayloadSchemaParams::Text(text_index_params) => text_index_params.validate(),
             PayloadSchemaParams::Bool(_) => Ok(()),
             PayloadSchemaParams::Datetime(_) => Ok(()),
             PayloadSchemaParams::Uuid(_) => Ok(()),
@@ -2793,6 +2944,56 @@ impl TryFrom<&PayloadFieldSchema> for TextIndexParams {
 }
 
 impl PayloadFieldSchema {
+    /// Store `nested` as its array key, so `offers` and `offers[]` give the same
+    /// schema. A schema is normalized once, as the collection stores it, so every node
+    /// and every segment sees the same params.
+    pub fn normalized(self) -> Self {
+        match self {
+            PayloadFieldSchema::FieldParams(mut params) => {
+                let nested = params.nested_mut();
+                *nested = nested.as_ref().map(JsonPath::array_key);
+                PayloadFieldSchema::FieldParams(params)
+            }
+            schema @ PayloadFieldSchema::FieldType(_) => schema,
+        }
+    }
+
+    /// Path to the array whose elements this index treats as separate entries, if any.
+    /// See [`PayloadSchemaParams::nested`].
+    pub fn nested(&self) -> Option<&JsonPath> {
+        match self {
+            PayloadFieldSchema::FieldType(_) => None,
+            PayloadFieldSchema::FieldParams(params) => params.nested(),
+        }
+    }
+
+    /// Check that `field` can be indexed with this schema: a per-element index needs
+    /// `field` inside the elements of its single-level `nested` array, and can't be a
+    /// tenant index.
+    pub fn validate_for_field(&self, field: &JsonPath) -> Result<(), String> {
+        let Some(nested) = self.nested() else {
+            return Ok(());
+        };
+        let array_key = nested.array_key();
+        if !is_single_array_level(&array_key.rest) {
+            return Err(format!(
+                "nested `{nested}` must point to a single array level, like `offers` or `offers[]`",
+            ));
+        }
+        if field.strip_prefix(&array_key).is_none() {
+            return Err(format!(
+                "field `{field}` must be inside the elements of nested `{nested}`, \
+                 like `{array_key}.price`",
+            ));
+        }
+        if self.expand().tenant_optimization() {
+            return Err(format!(
+                "nested `{nested}` can't be combined with `is_tenant` or `is_principal`",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn expand(&self) -> Cow<'_, PayloadSchemaParams> {
         match self {
             PayloadFieldSchema::FieldType(t) => Cow::Owned(t.expand()),
@@ -2815,10 +3016,10 @@ impl PayloadFieldSchema {
         }
     }
 
-    pub fn is_on_disk(&self) -> bool {
+    pub fn is_cold(&self) -> bool {
         match self {
             PayloadFieldSchema::FieldType(_) => false,
-            PayloadFieldSchema::FieldParams(params) => params.is_on_disk(),
+            PayloadFieldSchema::FieldParams(params) => params.is_cold(),
         }
     }
 
@@ -2880,6 +3081,25 @@ impl From<PayloadSchemaType> for PayloadFieldSchema {
     }
 }
 
+#[cfg(test)]
+impl PayloadFieldSchema {
+    /// This schema, normalized, as a per-element index of the `nested` array.
+    pub(crate) fn nested_in(self, nested: &str) -> Self {
+        let mut params = self.expand().into_owned();
+        *params.nested_mut() = Some(nested.parse().unwrap());
+        PayloadFieldSchema::FieldParams(params).normalized()
+    }
+}
+
+/// Whether the path `items` go through exactly one array.
+fn is_single_array_level(items: &[JsonPathItem]) -> bool {
+    let arrays = items.iter().filter(|item| match item {
+        JsonPathItem::Key(_) => false,
+        JsonPathItem::Index(_) | JsonPathItem::WildcardIndex => true,
+    });
+    arrays.count() == 1
+}
+
 impl TryFrom<PayloadIndexInfo> for PayloadFieldSchema {
     type Error = String;
 
@@ -2902,6 +3122,42 @@ impl TryFrom<PayloadIndexInfo> for PayloadFieldSchema {
                 params.kind(),
             )),
         }
+    }
+}
+
+/// Byte-blob analogue of [`Payload`]: the whole payload object as a single
+/// encoded blob, tagged with its encoding.
+///
+/// Read from storage by `retrieve_raw` and shipped as-is, so it is parsed once: when the
+/// receiving node applies the point.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, Hash)]
+pub struct RawPayload {
+    /// A compact byte string rather than the serde default of an integer sequence, which
+    /// is what the WAL would otherwise store.
+    ///
+    /// The helper is named through a `use` import rather than a full path: Qdrant Edge's
+    /// amalgamation rewrites paths in code but cannot see into attribute strings.
+    #[serde(with = "raw_bytes_serde")]
+    pub payload_bytes: Vec<u8>,
+}
+
+impl RawPayload {
+    /// Wrap payload bytes read from storage, which are plain uncompressed
+    /// serde_json.
+    pub fn from_storage_bytes(payload_bytes: Vec<u8>) -> Self {
+        Self { payload_bytes }
+    }
+
+    /// Parse the blob into a [`Payload`].
+    ///
+    /// Reported as user error, so an operation carrying a bad blob is skipped on WAL
+    /// replay rather than failing recovery.
+    pub fn decode(&self) -> OperationResult<Payload> {
+        serde_json::from_slice(&self.payload_bytes).map_err(|err| {
+            OperationError::MalformedPayloadBlob {
+                description: format!("Malformed raw payload blob: {err}"),
+            }
+        })
     }
 }
 
@@ -3025,6 +3281,26 @@ impl<S: Into<String>> From<S> for MatchPrefix {
     }
 }
 
+/// Match keyword values that contain the given string.
+///
+/// Byte-wise (hence, for valid UTF-8, character-wise) and case-sensitive,
+/// consistent with exact keyword and prefix matching. Served by a keyword
+/// index with the `prefix` option, through a scan of its key dictionary;
+/// without one, falls back to reading the payload.
+#[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub struct MatchSubstring {
+    pub substring: String,
+}
+
+impl<S: Into<String>> From<S> for MatchSubstring {
+    fn from(substring: S) -> Self {
+        MatchSubstring {
+            substring: substring.into(),
+        }
+    }
+}
+
 /// Exact match on any of the given values
 #[derive(Debug, Deserialize, Serialize, JsonSchema, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -3048,6 +3324,7 @@ pub enum MatchInterface {
     TextAny(MatchTextAny),
     Phrase(MatchPhrase),
     Prefix(MatchPrefix),
+    Substring(MatchSubstring),
     Any(MatchAny),
     Except(MatchExcept),
 }
@@ -3061,6 +3338,7 @@ pub enum Match {
     TextAny(MatchTextAny),
     Phrase(MatchPhrase),
     Prefix(MatchPrefix),
+    Substring(MatchSubstring),
     Any(MatchAny),
     Except(MatchExcept),
 }
@@ -3080,12 +3358,35 @@ impl Match {
         })
     }
 
+    pub fn new_substring(substring: &str) -> Self {
+        Self::Substring(MatchSubstring {
+            substring: substring.into(),
+        })
+    }
+
     pub fn new_any(any: AnyVariants) -> Self {
         Self::Any(MatchAny { any })
     }
 
     pub fn new_except(except: AnyVariants) -> Self {
         Self::Except(MatchExcept { except })
+    }
+
+    /// Whether values are matched by an unanchored substring.
+    ///
+    /// No key ordering bounds such a match, so answering it means looking at
+    /// every distinct value of the field, whichever index serves it.
+    pub fn is_substring(&self) -> bool {
+        match self {
+            Match::Substring(_) => true,
+            Match::Value(_)
+            | Match::Text(_)
+            | Match::TextAny(_)
+            | Match::Phrase(_)
+            | Match::Prefix(_)
+            | Match::Any(_)
+            | Match::Except(_) => false,
+        }
     }
 }
 
@@ -3109,6 +3410,9 @@ impl From<MatchInterface> for Match {
             }),
             MatchInterface::Phrase(MatchPhrase { phrase }) => Self::Phrase(MatchPhrase { phrase }),
             MatchInterface::Prefix(MatchPrefix { prefix }) => Self::Prefix(MatchPrefix { prefix }),
+            MatchInterface::Substring(MatchSubstring { substring }) => {
+                Self::Substring(MatchSubstring { substring })
+            }
         }
     }
 }
@@ -3267,9 +3571,7 @@ impl<'de> serde::Deserialize<'de> for RangeInterface {
 type OrderedFloatPayloadType = OrderedFloat<FloatPayloadType>;
 
 /// Range filter request
-#[macro_rules_attribute::macro_rules_derive(
-    crate::segment::common::macros::schemars_rename_generics
-)]
+#[macro_rules_attribute::macro_rules_derive(crate::segment::common::macros::schemars_rename_generics)]
 #[derive_args(< OrderedFloatPayloadType > => "Range", < DateTimePayloadType > => "DatetimeRange")]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -3719,6 +4021,7 @@ impl FieldCondition {
             Match::Phrase(_) => 0,
             Match::TextAny(_) => 0,
             Match::Prefix(_) => 0,
+            Match::Substring(_) => 0,
         }
     }
 }
@@ -4102,6 +4405,28 @@ impl Condition {
             Condition::Nested(nested_condition) => Some(nested_condition.array_key()),
             Condition::Filter(filter) => filter.iter_conditions().find_map(|c| c.targeted_key()),
             Condition::HasId(_)
+            | Condition::HasVector(_)
+            | Condition::Slice(_)
+            | Condition::CustomIdChecker(_) => None,
+        }
+    }
+
+    /// Key of the first [`Match::is_substring`] condition this condition
+    /// carries, nested filters included.
+    pub fn one_substring_match_key(&self) -> Option<PayloadKeyType> {
+        match self {
+            Condition::Field(field_condition) => field_condition
+                .r#match
+                .as_ref()
+                .is_some_and(Match::is_substring)
+                .then(|| field_condition.key.clone()),
+            Condition::Nested(nested_condition) => {
+                nested_condition.filter().one_substring_match_key()
+            }
+            Condition::Filter(filter) => filter.one_substring_match_key(),
+            Condition::IsEmpty(_)
+            | Condition::IsNull(_)
+            | Condition::HasId(_)
             | Condition::HasVector(_)
             | Condition::Slice(_)
             | Condition::CustomIdChecker(_) => None,
@@ -4555,6 +4880,13 @@ impl Filter {
             .max()
             .unwrap_or(0)
     }
+
+    /// Key of the first [`Match::is_substring`] condition in this filter,
+    /// nested filters included.
+    pub fn one_substring_match_key(&self) -> Option<PayloadKeyType> {
+        self.iter_conditions()
+            .find_map(Condition::one_substring_match_key)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -4581,7 +4913,8 @@ pub enum SnapshotFormat {
     /// The collection snapshot contains nested tar archives for segments.
     /// Distinguished by a single top-level directory `snapshot` in each segment
     /// tar archive. RocksDB data stored as backups and requires unpacking
-    /// procedure.
+    /// procedure. Note since Qdrant `>=1.18.0` snapshots including RocksDB files cannot be loaded
+    /// because RocksDB support is completely removed, a warning will be shown on restore.
     ///
     /// ```plaintext
     /// ./0/segments/
@@ -4695,9 +5028,9 @@ mod tests {
         assert_eq!(Memory::from_on_disk_heap(true), Memory::Cold);
         assert_eq!(Memory::from_on_disk_heap(false), Memory::Pinned);
 
-        assert!(Memory::Cold.is_on_disk());
-        assert!(!Memory::Cached.is_on_disk());
-        assert!(!Memory::Pinned.is_on_disk());
+        assert!(Memory::Cold.is_cold());
+        assert!(!Memory::Cached.is_cold());
+        assert!(!Memory::Pinned.is_cold());
 
         assert!(!Memory::Cold.is_heap());
         assert!(!Memory::Cached.is_heap());
@@ -4919,16 +5252,6 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    #[ignore]
-    fn test_rmp_vs_cbor_deserialize() {
-        let payload = payload_json! {"payload_key": "payload_value"};
-        let raw = rmp_serde::to_vec(&payload).unwrap();
-        let de_record: Payload = serde_cbor::from_slice(&raw).unwrap();
-        eprintln!("payload = {payload:#?}");
-        eprintln!("de_record = {de_record:#?}");
-    }
-
     #[rstest]
     #[case::rfc_3339("2020-03-01T00:00:00Z")]
     #[case::rfc_3339_custom_tz("2020-03-01T00:00:00-09:00")]
@@ -4959,6 +5282,33 @@ mod tests {
 
         // Having or not the Z at the end of the string both mean UTC time
         assert_eq!(datetime.timestamp(), datetime_no_z.timestamp());
+    }
+
+    /// Sub-microsecond digits must be truncated on parse, so that range filters give the same
+    /// result with and without a payload index. See: <https://github.com/qdrant/qdrant/issues/11087>
+    #[rstest]
+    #[case::one_nano("2024-01-01T00:00:00.000000001Z", "2024-01-01T00:00:00Z")]
+    #[case::nanos("2024-01-01T00:00:00.123456789Z", "2024-01-01T00:00:00.123456Z")]
+    #[case::without_z("2024-01-01T00:00:00.123456789", "2024-01-01T00:00:00.123456")]
+    #[case::with_tz("2024-01-01T01:00:00.123456789+01:00", "2024-01-01T00:00:00.123456Z")]
+    #[case::before_epoch("1969-12-31T23:59:59.999999999Z", "1969-12-31T23:59:59.999999Z")]
+    fn test_datetime_truncates_to_micros(#[case] input: &str, #[case] expected: &str) {
+        let datetime = DateTimePayloadType::from_str(input).unwrap();
+        let expected = DateTimePayloadType::from_str(expected).unwrap();
+        assert_eq!(datetime, expected);
+
+        // Must match the microsecond timestamp the payload index stores
+        let from_timestamp = DateTimePayloadType::from_timestamp(datetime.timestamp()).unwrap();
+        assert_eq!(datetime, from_timestamp);
+
+        // Range checks must agree with the index on the truncated value
+        let range = Range {
+            lt: None,
+            gt: Some(expected),
+            gte: None,
+            lte: None,
+        };
+        assert!(!range.check_range(datetime));
     }
 
     #[test]
@@ -5003,9 +5353,9 @@ mod tests {
     fn test_datetime_payload_type_binary_roundtrip() {
         let original = DateTimePayloadType::from_str("2024-06-15T12:30:45Z").unwrap();
 
-        // rmp-serde uses non-human-readable format
-        let binary = rmp_serde::to_vec(&original).expect("serialize");
-        let restored: DateTimePayloadType = rmp_serde::from_slice(&binary).expect("deserialize");
+        // serde_cbor uses non-human-readable format
+        let binary = serde_cbor::to_vec(&original).expect("serialize");
+        let restored: DateTimePayloadType = serde_cbor::from_slice(&binary).expect("deserialize");
 
         assert_eq!(original, restored);
     }
@@ -5024,9 +5374,9 @@ mod tests {
             lte: Some(dt_lte),
         });
 
-        // rmp-serde uses non-human-readable format
-        let binary = rmp_serde::to_vec(&range).expect("serialize");
-        let restored: RangeInterface = rmp_serde::from_slice(&binary).expect("deserialize");
+        // serde_cbor uses non-human-readable format
+        let binary = serde_cbor::to_vec(&range).expect("serialize");
+        let restored: RangeInterface = serde_cbor::from_slice(&binary).expect("deserialize");
 
         assert_eq!(range, restored);
     }
@@ -5151,7 +5501,7 @@ mod tests {
 
     #[test]
     fn test_datetime_wrapper_transcoding() {
-        let expected = DateTimeWrapper(chrono::Utc::now());
+        let expected = DateTimeWrapper::from(chrono::Utc::now());
         let transcoded = DateTimeWrapper::from_str(&expected.to_string()).unwrap();
         assert_eq!(expected, transcoded);
     }
@@ -6259,6 +6609,18 @@ mod tests {
         let deserialized: Filter = serde_cbor::from_slice(&cbor_bytes).unwrap();
         assert_eq!(filter, deserialized);
     }
+
+    #[rstest]
+    #[case::traversal("x/../../tmp/pwned", false)]
+    #[case::absolute("/tmp/pwned", false)]
+    #[case::default("", true)]
+    #[case::plain("image", true)]
+    #[case::legacy_nested("a/b", true)]
+    fn vector_name_map_rejects_escaping_names(#[case] name: &str, #[case] ok: bool) {
+        let result =
+            deserialize_vector_name_map::<_, serde_json::Value>(serde_json::json!({ name: {} }));
+        assert_eq!(result.is_ok(), ok, "{name:?}: {result:?}");
+    }
 }
 
 fn shard_key_string_example() -> String {
@@ -6269,7 +6631,7 @@ fn shard_key_number_example() -> u64 {
     12
 }
 
-#[derive(Deserialize, Serialize, JsonSchema, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Deserialize, Serialize, JsonSchema,  Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum ShardKey {
     #[schemars(
@@ -6278,6 +6640,7 @@ pub enum ShardKey {
     )]
     Keyword(EcoString),
     #[schemars(example = "shard_key_number_example")]
+    
     Number(u64),
 }
 

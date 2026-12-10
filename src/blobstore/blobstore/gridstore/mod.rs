@@ -8,13 +8,11 @@ use std::cmp;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::common::counter::counter_cell::CounterCell;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::counter::referenced_counter::HwMetricRefCounter;
+use ahash::AHashMap;
+use crate::common::ambient::hw::HwMetric;
 use crate::common::generic_consts::{AccessPattern, Random, Sequential};
 use crate::common::is_alive_lock::IsAliveLock;
-use crate::common::universal_io::{Populate, UniversalWrite, UniversalWriteFileOps, UserData};
-use ahash::AHashMap;
+use crate::common::universal_io::{Populate, UniversalWrite, UniversalWriteFs, UserData};
 use itertools::Itertools;
 use parking_lot::RwLock;
 pub(super) use reader::GridstoreReader;
@@ -22,15 +20,13 @@ pub(super) use view::GridstoreView;
 
 use self::bitmask::Bitmask;
 use self::pages::{Pages, page_path};
-use super::Flusher;
 use super::reader::CONFIG_FILENAME;
+use super::{Flusher, ITER_BATCH_SIZE, iter_batch_in_order};
 use crate::blobstore::Result;
 use crate::blobstore::blob::Blob;
 use crate::blobstore::config::{GridstoreConfig, StorageConfig};
 use crate::blobstore::error::BlobstoreError;
-use crate::blobstore::tracker::{
-    BlockOffset, PageId, PointOffset, PointerUpdates, Tracker, ValuePointer,
-};
+use crate::blobstore::tracker::{BlockOffset, PageId, PointOffset, PointerUpdates, Tracker, ValuePointer};
 
 /// Read-write storage for values of type `V`, operating in mutable mode.
 ///
@@ -44,7 +40,6 @@ pub struct Gridstore<V, S>
 where
     S: UniversalWrite + 'static,
 {
-    pub(super) fs: S::Fs,
     pub(super) config: GridstoreConfig,
     pub(super) tracker: Arc<RwLock<Tracker<S>>>,
     pub(super) pages: Arc<RwLock<Pages<S>>>,
@@ -56,6 +51,11 @@ where
     pub(super) _value_type: std::marker::PhantomData<V>,
     /// Lock to prevent concurrent flushes and used for waiting for ongoing flushes to finish.
     is_alive_flush_lock: IsAliveLock,
+    /// Whether the region gaps have been rebuilt from the bitmask since startup
+    ///
+    /// An unclean shutdown can leave persisted gaps inconsistent with the bitmask. If we detect
+    /// this case at runtime, rebuild the gaps from the bitmask, at most once.
+    pub(super) gaps_rebuilt: bool,
 }
 
 impl<V, S> Gridstore<V, S>
@@ -101,32 +101,29 @@ where
     ///
     /// `base_path` is the directory where the storage files will be stored.
     /// It should exist already.
-    pub(super) fn new(fs: S::Fs, base_path: PathBuf, config: GridstoreConfig) -> Result<Self> {
+    pub(super) fn new(fs: &S::Fs, base_path: PathBuf, config: GridstoreConfig) -> Result<Self> {
         let config_path = base_path.join(CONFIG_FILENAME);
 
-        let bitmask = Bitmask::create(&fs, &base_path, config.clone())?;
+        let bitmask = Bitmask::create(fs, &base_path, config.clone())?;
 
         let storage = Self {
-            tracker: Arc::new(RwLock::new(Tracker::new(&fs, &base_path, None)?)),
+            tracker: Arc::new(RwLock::new(Tracker::new(fs, &base_path, None)?)),
             pages: Arc::new(RwLock::new(Pages::new(base_path.clone(), true))),
             base_path,
             config,
-            fs,
             _value_type: std::marker::PhantomData,
             bitmask: Arc::new(RwLock::new(bitmask)),
             is_alive_flush_lock: IsAliveLock::new(),
+            gaps_rebuilt: false,
         };
 
         let new_page_id = storage.next_page_id();
         let path = page_path(&storage.base_path, new_page_id);
-        storage.create_page_file(&path)?;
-        storage
-            .pages
-            .write()
-            .attach_page(&storage.fs, &path, Populate::No)?;
+        storage.create_page_file(fs, &path)?;
+        storage.pages.write().attach_page(fs, &path, Populate::No)?;
 
         let config_bytes = serde_json::to_vec(&StorageConfig::Mutable(storage.config.clone()))?;
-        storage.fs.atomic_save(&config_path, &config_bytes)?;
+        fs.atomic_save(&config_path, &config_bytes)?;
 
         Ok(storage)
     }
@@ -135,17 +132,18 @@ where
     ///
     /// Uses the bitmask to infer page count for consistency with the write path.
     pub(super) fn open(
-        fs: S::Fs,
+        fs: &S::Fs,
         base_path: PathBuf,
         config: GridstoreConfig,
         populate: Populate,
     ) -> Result<Self> {
         // Writable store: open pages and tracker writable so it can append.
-        let tracker = Tracker::open(&fs, &base_path, populate, true)?;
-        let bitmask = Bitmask::open(&fs, &base_path, config.clone())?;
+        let mut tracker = Tracker::open(fs, &base_path, populate, true)?;
+        tracker.replay_journal()?;
+        let mut bitmask = Bitmask::open(fs, &base_path, config.clone())?;
         let num_pages = bitmask.infer_num_pages();
 
-        let pages = Pages::open(&fs, &base_path, true, populate)?;
+        let pages = Pages::open(fs, &base_path, true, populate)?;
         let loaded_pages = pages.num_pages();
 
         if loaded_pages != num_pages {
@@ -154,8 +152,23 @@ where
             )));
         }
 
+        // The region gaps are persisted separately from the bitmask without ordering guarantees,
+        // so an unclean shutdown can leave them covering a different number of regions (e.g.
+        // phantom entries from a lost `extend` writeback). Such entries would make page creation
+        // panic, so repair a length divergence up front — the check is a cheap length
+        // comparison. Content-level staleness is still repaired lazily, see
+        // `find_or_create_available_blocks`.
+        let mut gaps_rebuilt = false;
+        if bitmask.gaps_length_mismatch()?.is_some() {
+            log::warn!(
+                "Detected region gaps length mismatch for Gridstore bitmask at {base_path:?}, rebuilding gaps from the bitmask",
+            );
+            // Replaces the gaps file, which must happen before anything else can map it.
+            bitmask = bitmask.into_rebuilt_gaps(fs)?;
+            gaps_rebuilt = true;
+        }
+
         Ok(Self {
-            fs,
             config,
             tracker: Arc::new(RwLock::new(tracker)),
             pages: Arc::new(RwLock::new(pages)),
@@ -163,38 +176,82 @@ where
             base_path,
             _value_type: std::marker::PhantomData,
             is_alive_flush_lock: IsAliveLock::new(),
+            gaps_rebuilt,
         })
+    }
+
+    /// Don't journal pointer writes on flush, see [`Blobstore::disable_journal`].
+    ///
+    /// [`Blobstore::disable_journal`]: super::Blobstore::disable_journal
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    pub(super) fn disable_journal(&mut self) {
+        self.tracker.write().disable_journal();
     }
 
     /// Create a new page and return its id.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    pub(super) fn create_new_page(&mut self) -> Result<u32> {
+    pub(super) fn create_new_page(&mut self, fs: &S::Fs) -> Result<u32> {
         let new_page_id = self.next_page_id();
         let path = page_path(&self.base_path, new_page_id);
-        self.create_page_file(&path)?;
-        self.pages
-            .write()
-            .attach_page(&self.fs, &path, Populate::No)?;
+        self.create_page_file(fs, &path)?;
+        self.pages.write().attach_page(fs, &path, Populate::No)?;
 
         self.bitmask.write().cover_new_page()?;
 
         Ok(new_page_id)
     }
 
-    fn create_page_file(&self, path: &std::path::Path) -> Result<()> {
-        self.fs.create(path, self.config.page_size_bytes)?;
+    fn create_page_file(&self, fs: &S::Fs, path: &std::path::Path) -> Result<()> {
+        fs.create(path, self.config.page_size_bytes)?;
         Ok(())
     }
 
     fn find_or_create_available_blocks(
         &mut self,
+        fs: &S::Fs,
         num_blocks: u32,
     ) -> Result<(PageId, BlockOffset)> {
         debug_assert!(num_blocks > 0, "num_blocks must be greater than 0");
 
+        if let Some(available) = self.try_find_or_create_available_blocks(fs, num_blocks)? {
+            return Ok(available);
+        }
+
+        // No fitting gap was found even though enough pages should be covered by now. This signals
+        // the gaps are inconsistent with the bitmask. Stale gaps can occur after an unclean
+        // shutdown. Rebuild the gaps at most once from the bitmask and try again.
+        if self.gaps_rebuilt {
+            panic!(
+                "No available blocks in gridstore at {:?} after creating a new page, \
+                 even though the region gaps have already been rebuilt",
+                self.base_path,
+            );
+        }
+        self.gaps_rebuilt = true;
+
+        log::warn!(
+            "Detected inconsistent region gaps for Gridstore bitmask at {:?}, rebuilding gaps from the bitmask",
+            self.base_path,
+        );
+        self.bitmask.write().rebuild_gaps()?;
+
+        Ok(self
+            .try_find_or_create_available_blocks(fs, num_blocks)?
+            .expect("New page has just been created and gaps have just been rebuilt"))
+    }
+
+    /// Find a spot for `num_blocks` contiguous blocks, creating new pages as needed.
+    ///
+    /// Returns `None` if no spot was found even after page creation, which only happens when the
+    /// region gaps are inconsistent with the bitmask.
+    fn try_find_or_create_available_blocks(
+        &mut self,
+        fs: &S::Fs,
+        num_blocks: u32,
+    ) -> Result<Option<(PageId, BlockOffset)>> {
         let bitmask_guard = self.bitmask.read();
         if let Some((page_id, block_offset)) = bitmask_guard.find_available_blocks(num_blocks)? {
-            return Ok((page_id, block_offset));
+            return Ok(Some((page_id, block_offset)));
         }
         let trailing_free_blocks = bitmask_guard.trailing_free_blocks()?;
 
@@ -205,16 +262,10 @@ where
         let num_pages =
             (missing_blocks * self.config.block_size_bytes).div_ceil(self.config.page_size_bytes);
         for _ in 0..num_pages {
-            self.create_new_page()?;
+            self.create_new_page(fs)?;
         }
 
-        let available = self
-            .bitmask
-            .read()
-            .find_available_blocks(num_blocks)?
-            .expect("New page has just been created");
-
-        Ok(available)
+        self.bitmask.read().find_available_blocks(num_blocks)
     }
 
     /// Write value into a new cell, considering that it can span more than one page.
@@ -236,11 +287,12 @@ where
     /// Returns true if the value existed previously and was updated, false if it was newly inserted.
     pub(super) fn put_value(
         &mut self,
+        fs: &S::Fs,
         point_offset: PointOffset,
         value: &V,
-        hw_counter: HwMetricRefCounter,
+        hw_metric: HwMetric,
     ) -> Result<bool> {
-        self.put_value_bytes(point_offset, value.to_bytes(), hw_counter)
+        self.put_value_bytes(fs, point_offset, value.to_bytes(), hw_metric)
     }
 
     /// Put an already serialized value in the storage.
@@ -251,9 +303,10 @@ where
     /// Returns true if the value existed previously and was updated, false if it was newly inserted.
     pub(super) fn put_value_bytes(
         &mut self,
+        fs: &S::Fs,
         point_offset: PointOffset,
         value_bytes: Vec<u8>,
-        hw_counter: HwMetricRefCounter,
+        hw_metric: HwMetric,
     ) -> Result<bool> {
         // This function needs to NOT corrupt data in case of a crash.
         //
@@ -306,11 +359,11 @@ where
         let comp_value = self.with_view(|view| view.compress(value_bytes));
         let value_size = comp_value.len();
 
-        hw_counter.incr_delta(value_size);
+        hw_metric.bump(value_size);
 
         let required_blocks = Self::blocks_for_value(value_size, self.config.block_size_bytes);
         let (start_page_id, block_offset) =
-            self.find_or_create_available_blocks(required_blocks)?;
+            self.find_or_create_available_blocks(fs, required_blocks)?;
 
         self.write_into_pages(&comp_value, start_page_id, block_offset)?;
 
@@ -340,8 +393,8 @@ where
 
         self.with_view(|view| {
             let raw = view.read_from_pages::<Random>(pointer)?;
-            let decompressed = view.decompress(raw);
-            let value = V::from_bytes(&decompressed);
+            let decompressed = view.decompress(raw)?;
+            let value = V::from_bytes(&decompressed)?;
             Ok(Some(value))
         })
     }
@@ -349,14 +402,14 @@ where
     /// Clear the storage, going back to the initial state.
     ///
     /// Completely wipes the storage, and recreates it with a single empty page.
-    pub(super) fn clear(&mut self) -> Result<()> {
+    pub(super) fn clear(&mut self, fs: &S::Fs) -> Result<()> {
         self.is_alive_flush_lock.blocking_mark_dead();
         self.pages.write().clear();
 
-        self.fs.remove_dir(&self.base_path)?;
-        self.fs.create_dir(&self.base_path)?;
+        fs.remove_dir(&self.base_path)?;
+        fs.create_dir(&self.base_path)?;
 
-        *self = Self::new(self.fs.clone(), self.base_path.clone(), self.config.clone())?;
+        *self = Self::new(fs, self.base_path.clone(), self.config.clone())?;
 
         Ok(())
     }
@@ -365,9 +418,8 @@ where
     ///
     /// Takes ownership because this function leaves Gridstore in an inconsistent state which does
     /// not allow further usage. Use [`clear`](Self::clear) instead to clear and reuse the storage.
-    pub(super) fn wipe(self) -> Result<()> {
+    pub(super) fn wipe(self, fs: &S::Fs) -> Result<()> {
         let Self {
-            fs,
             tracker,
             pages,
             bitmask,
@@ -375,6 +427,7 @@ where
             config: _,
             _value_type,
             is_alive_flush_lock,
+            gaps_rebuilt: _,
         } = self;
 
         is_alive_flush_lock.blocking_mark_dead();
@@ -392,9 +445,8 @@ where
     pub(super) fn get_value<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<V>> {
-        self.with_view(|view| view.get_value::<P>(point_offset, hw_counter))
+        self.with_view(|view| view.get_value::<P>(point_offset))
     }
 
     /// Get the serialized value for a given point offset.
@@ -403,10 +455,9 @@ where
     pub(super) fn get_value_bytes<P: AccessPattern>(
         &self,
         point_offset: PointOffset,
-        hw_counter: &HardwareCounterCell,
     ) -> Result<Option<Vec<u8>>> {
         self.with_view(|view| {
-            let bytes = view.get_value_bytes::<P>(point_offset, hw_counter)?;
+            let bytes = view.get_value_bytes::<P>(point_offset)?;
             Ok(bytes.map(Cow::into_owned))
         })
     }
@@ -418,7 +469,7 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         mut callback: impl FnMut(U, PointOffset, Option<V>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -432,7 +483,7 @@ where
                     callback(user_data, point_offset, value)?;
                     Ok(true)
                 },
-                hw_counter_cell,
+                hw_metric,
             )
         })?;
 
@@ -444,7 +495,7 @@ where
         &self,
         point_offsets: impl Iterator<Item = (U, PointOffset)>,
         mut callback: impl FnMut(U, PointOffset, Option<&[u8]>) -> Result<(), E>,
-        hw_counter_cell: &CounterCell,
+        hw_metric: Option<HwMetric>,
     ) -> Result<(), E>
     where
         P: AccessPattern,
@@ -458,7 +509,7 @@ where
                     callback(user_data, point_offset, bytes)?;
                     Ok(true)
                 },
-                hw_counter_cell,
+                hw_metric,
             )
         })?;
 
@@ -467,21 +518,23 @@ where
 
     #[cfg(test)]
     pub(super) fn get_pointer(&self, point_offset: PointOffset) -> Option<ValuePointer> {
-        self.tracker.read().get(point_offset).ok().flatten()
+        use crate::blobstore::tracker::TrackerRead as _;
+        self.tracker
+            .read()
+            .get::<crate::common::generic_consts::Random>(point_offset)
+            .ok()
+            .flatten()
     }
 
     pub(super) fn max_point_offset(&self) -> PointOffset {
         self.tracker.read().pointer_count()
     }
 
-    /// Iterate over all values and execute callback for each one. Missing values are skipped.
+    /// Iterate over all values in ascending order of point offsets and execute callback for each
+    /// one. Missing values are skipped.
     ///
     /// Return `false` from the callback to stop iteration early.
-    pub(super) fn iter<F, E>(
-        &self,
-        mut callback: F,
-        hw_counter: HwMetricRefCounter,
-    ) -> Result<(), E>
+    pub(super) fn iter<F, E>(&self, mut callback: F, hw_metric: HwMetric) -> Result<(), E>
     where
         F: FnMut(PointOffset, V) -> Result<bool, E>,
         E: From<BlobstoreError>,
@@ -490,6 +543,7 @@ where
         let mut max_offset = PointOffset::MAX;
 
         let mut should_continue = true;
+        let mut batch = Vec::new();
 
         while current_offset < max_offset && should_continue {
             // Iterate in batches to allow releasing read locks
@@ -504,23 +558,26 @@ where
                     return Ok(());
                 }
 
-                const BATCH_SIZE: u32 = 256;
-                let end_offset = current_offset.saturating_add(BATCH_SIZE);
+                let end_offset = current_offset.saturating_add(ITER_BATCH_SIZE);
                 let end_offset = cmp::min(end_offset, max_offset);
 
                 let point_offsets =
                     (current_offset..end_offset).map(|point_offset| ((), point_offset));
 
-                should_continue = view.read_values::<Sequential, _, _>(
-                    point_offsets,
-                    |_, point_offset, value| -> Result<_, E> {
-                        let Some(value) = value else {
-                            return Ok(true);
-                        };
-
-                        callback(point_offset, value)
+                should_continue = iter_batch_in_order(
+                    &mut batch,
+                    |batch| {
+                        view.read_values::<Sequential, _, _>(
+                            point_offsets,
+                            |_, point_offset, value| -> Result<_, E> {
+                                batch.extend(value.map(|value| (point_offset, value)));
+                                Ok(true)
+                            },
+                            Some(hw_metric),
+                        )?;
+                        Ok(())
                     },
-                    &hw_counter,
+                    &mut callback,
                 )?;
 
                 if should_continue {
@@ -592,6 +649,13 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
         tracker: &Arc<RwLock<Tracker<S>>>,
         pending_updates: AHashMap<PointOffset, PointerUpdates>,
     ) -> crate::blobstore::Result<Vec<ValuePointer>> {
+        // Journal the pointer writes first, so opening can repair a torn write to the tracker.
+        // Not holding the tracker lock during the sync
+        let journal = tracker.read().journal();
+        if let Some(journal) = &journal {
+            journal.append(&pending_updates)?;
+        }
+
         let (old_pointers, tracker_flusher) = {
             let mut guard = tracker.write();
             let old_pointers = guard.write_pending(pending_updates)?;
@@ -599,6 +663,14 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
             (old_pointers, flusher)
         };
         tracker_flusher()?;
+
+        // The tracker is durable, so the journal isn't needed anymore. Remove it once it grew large
+        if let Some(journal) = &journal
+            && let Err(err) = journal.remove_if_large()
+        {
+            log::warn!("Failed to remove Gridstore tracker journal: {err}");
+        }
+
         Ok(old_pointers)
     }
 
@@ -638,7 +710,6 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
     /// Drop disk cache.
     pub(super) fn clear_cache(&self) -> crate::blobstore::Result<()> {
         let Self {
-            fs: _,
             config: _,
             tracker: _,
             pages,
@@ -646,6 +717,7 @@ impl<V, S: UniversalWrite + 'static> Gridstore<V, S> {
             base_path: _,
             _value_type,
             is_alive_flush_lock: _,
+            gaps_rebuilt: _,
         } = self;
         pages.read().clear_cache()?;
         bitmask.read().clear_cache()?;

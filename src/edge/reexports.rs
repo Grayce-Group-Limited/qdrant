@@ -1,17 +1,13 @@
-// Modified for the immutable Edge experiment: expose existing feature initialization.
-// Original defaults and normalization are unchanged.
-pub use crate::common::flags::{FeatureFlags, init_feature_flags};
-
 mod reexports_from_qdrant_crates {
+    pub use crate::common::budget::ResourceBudget;
     pub use crate::segment::common::operation_error::{OperationError, OperationResult};
-    pub use crate::segment::data_types::facets::{
-        FacetHit, FacetResponse, FacetValue, FacetValueHit,
-    };
+    pub use crate::segment::data_types::facets::{FacetHit, FacetResponse, FacetValue, FacetValueHit};
     pub use crate::segment::data_types::fully_qualified_point::FullyQualifiedPoint;
     pub use crate::segment::data_types::index::{
-        BoolIndexParams, DatetimeIndexParams, FloatIndexParams, GeoIndexParams, IntegerIndexParams,
-        KeywordIndexParams, Language, SnowballLanguage, SnowballParams, StopwordsSet,
-        TextIndexParams, TokenizerType, UuidIndexParams,
+        BoolIndexParams, DatetimeIndexParams, DisabledStemmerParams, FloatIndexParams,
+        GeoIndexParams, IntegerIndexParams, KeywordIndexParams, Language, NoStemmer, Snowball,
+        SnowballLanguage, SnowballParams, StemmingAlgorithm, StopwordsInterface, StopwordsSet,
+        TextIndexParams, TextScoringParams, TextScoringType, TokenizerType, UuidIndexParams,
     };
     pub use crate::segment::data_types::load_profile::LoadProfile;
     pub use crate::segment::data_types::modifier::Modifier;
@@ -32,19 +28,21 @@ mod reexports_from_qdrant_crates {
         ExtendedPointId as PointId, FieldCondition, Filter, GeoBoundingBox, GeoLineString,
         GeoPoint, GeoPolygon, GeoRadius, HasIdCondition, HasVectorCondition,
         HnswConfig as HnswIndexConfig, IdfCorpusParams, IdfParams, IdfScope, IsEmptyCondition,
-        IsNullCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchText,
-        MatchTextAny, MatchValue, MinShould, MultiVectorComparator, MultiVectorConfig, Nested,
-        NestedCondition, Payload, PayloadFieldSchema, PayloadIndexInfo, PayloadSchemaParams,
-        PayloadSchemaType, PayloadSelector, PayloadSelectorExclude, PayloadSelectorInclude,
-        ProductQuantizationConfig, QuantizationConfig, QuantizationSearchParams, Range,
-        RangeInterface, ScalarQuantizationConfig, ScalarType, ScoredPoint, SearchParams,
-        SegmentConfig, SegmentState, Slice, SliceCondition, SparseVectorDataConfig, ValueVariants,
-        ValuesCount, VectorDataConfig, VectorStorageDatatype, WithPayloadInterface, WithVector,
+        IsNullCondition, Match, MatchAny, MatchExcept, MatchPhrase, MatchPrefix, MatchSubstring,
+        MatchText, MatchTextAny, MatchValue, Memory, MinShould, MultiVectorComparator,
+        MultiVectorConfig, Nested, NestedCondition, Payload, PayloadFieldSchema, PayloadIndexInfo,
+        PayloadSchemaParams, PayloadSchemaType, PayloadSelector, PayloadSelectorExclude,
+        PayloadSelectorInclude, ProductQuantizationConfig, QuantizationConfig,
+        QuantizationSearchParams, Range, RangeInterface, ScalarQuantizationConfig, ScalarType,
+        ScoredPoint, SearchParams, SegmentConfig, SegmentState, Slice, SliceCondition,
+        SparseVectorDataConfig, ValueVariants, ValuesCount, VectorDataConfig,
+        VectorStorageDatatype, WithPayloadInterface, WithVector,
     };
     pub use crate::segment::vector_storage::query::{
         ContextPair, ContextQuery, DiscoverQuery, FeedbackItem,
         NaiveFeedbackCoefficients as NaiveFeedbackStrategy,
         NaiveFeedbackQuery as FeedbackNaiveQuery, RecoQuery as RecommendQuery,
+        avg_vector_for_recommendation,
     };
     pub use crate::shard::operations::payload_ops::{DeletePayloadOp, PayloadOps, SetPayloadOp};
     pub use crate::shard::operations::point_ops::{
@@ -60,10 +58,9 @@ mod reexports_from_qdrant_crates {
     pub use crate::shard::operations::{
         CollectionUpdateOperations as UpdateOperation, CreateIndex, FieldIndexOperations,
     };
-    pub use crate::shard::query::formula::{
-        ExpressionInternal as Expression, FormulaInternal as Formula,
-    };
+    pub use crate::shard::query::formula::{ExpressionInternal as Expression, FormulaInternal as Formula};
     pub use crate::shard::query::query_enum::QueryEnum;
+    pub use crate::shard::query::text::TextScoringQuery;
     pub use crate::shard::query::{
         FusionInternal as Fusion, MmrInternal as Mmr, SampleInternal as Sample, ScoringQuery,
     };
@@ -74,7 +71,7 @@ pub use reexports_from_qdrant_crates::*;
 
 /// TODO: We need to do something these duplicates of Vector/Point structures
 mod todo_to_clean_up {
-    pub use crate::segment::data_types::vectors::{VectorInternal, VectorStructInternal};
+    pub use crate::segment::data_types::vectors::{VectorInternal, VectorRef, VectorStructInternal};
     pub use crate::shard::operations::point_ops::{
         PointStructPersisted, VectorPersisted, VectorStructPersisted,
     };

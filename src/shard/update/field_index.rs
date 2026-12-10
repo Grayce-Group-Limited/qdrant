@@ -1,6 +1,5 @@
 //! Payload field index operations: create and delete field indexes.
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::build_index_result::BuildFieldIndexResult;
 use crate::segment::types::{PayloadFieldSchema, PayloadKeyTypeRef, SeqNumberType};
@@ -12,7 +11,6 @@ pub fn create_field_index(
     op_num: SeqNumberType,
     field_name: PayloadKeyTypeRef,
     field_schema: Option<&PayloadFieldSchema>,
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<usize> {
     let Some(field_schema) = field_schema else {
         return Err(OperationError::TypeInferenceError {
@@ -20,7 +18,7 @@ pub fn create_field_index(
         });
     };
 
-    segments.apply_segments(|write_segment| {
+    segments.apply_segments_with_id(|segment_id, write_segment| {
         write_segment.with_upgraded(|segment| {
             segment.delete_field_index_if_incompatible(op_num, field_name, field_schema)
         })?;
@@ -42,11 +40,13 @@ pub fn create_field_index(
         let already_indexed =
             write_segment.get_indexed_fields().get(field_name) == Some(field_schema);
         if !already_indexed {
-            segments.with_flush_serialized(|| write_segment.flush(true))?;
+            // Also flushes the destinations of pending copy-on-write moves out of this
+            // segment first; see `SegmentHolder::flush_segment_with_cow_destinations`.
+            segments.flush_segment_with_cow_destinations(segment_id, &**write_segment)?;
         }
 
         let (schema, indexes) =
-            match write_segment.build_field_index(op_num, field_name, field_schema, hw_counter)? {
+            match write_segment.build_field_index(op_num, field_name, field_schema)? {
                 BuildFieldIndexResult::SkippedByVersion => {
                     return Ok(false);
                 }

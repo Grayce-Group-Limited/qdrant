@@ -12,7 +12,7 @@ use crate::common::universal_io::simple_disk_cache::REMOTE_OPEN_OPTIONS;
 use crate::common::universal_io::simple_disk_cache::local_state::LocalState;
 use crate::common::universal_io::{
     ListedFile, OpenExtra, OpenOptions, OwnedPipeline, Populate, UioResult, UniversalIoError,
-    UniversalRead, UniversalReadFileOps, UniversalReadFs,
+    UniversalRead, UniversalReadFs,
 };
 
 /// Construction context for [`DiskCacheFs`]: carries the
@@ -27,9 +27,11 @@ pub struct DiskCacheFsContext<C> {
 #[derive(Default, Debug)]
 pub struct DiskCacheFsOpenExtra<RemoteExtra: OpenExtra> {
     /// Extra options passed to the remote
-    remote_extra: RemoteExtra,
+    pub(super) remote_extra: RemoteExtra,
     /// The length of the file, if known
-    known_len: Option<u64>,
+    pub(super) known_len: Option<u64>,
+    /// Entity tag of the remote object, if known
+    pub(super) known_etag: Option<String>,
 }
 
 impl<RemoteExtra: OpenExtra> OpenExtra for DiskCacheFsOpenExtra<RemoteExtra> {
@@ -41,6 +43,15 @@ impl<RemoteExtra: OpenExtra> OpenExtra for DiskCacheFsOpenExtra<RemoteExtra> {
         Self {
             remote_extra: self.remote_extra,
             known_len: Some(known_len),
+            known_etag: self.known_etag,
+        }
+    }
+
+    fn with_known_etag(self, known_etag: Option<String>) -> Self {
+        Self {
+            remote_extra: self.remote_extra,
+            known_len: self.known_len,
+            known_etag,
         }
     }
 }
@@ -58,8 +69,8 @@ pub struct DiskCacheFs<R>
 where
     R: UniversalRead,
 {
-    config: Arc<DiskCacheConfig>,
-    remote_fs: R::Fs,
+    pub(super) config: Arc<DiskCacheConfig>,
+    pub(super) remote_fs: R::Fs,
 }
 
 impl<R> Clone for DiskCacheFs<R>
@@ -90,7 +101,18 @@ where
 }
 
 impl<R: UniversalRead> DiskCacheFs<R> {
-    fn open_remote(
+    /// Wrap an already-built remote filesystem handle. The config-driven
+    /// path is [`UniversalReadFs::from_context`].
+    pub fn new(config: Arc<DiskCacheConfig>, remote_fs: R::Fs) -> Self {
+        Self { config, remote_fs }
+    }
+
+    /// The remote filesystem missing blocks are fetched from.
+    pub fn remote_fs(&self) -> &R::Fs {
+        &self.remote_fs
+    }
+
+    pub(super) fn open_remote(
         &self,
         path: impl AsRef<Path>,
         extra: <R::Fs as UniversalReadFs>::OpenExtra,
@@ -100,11 +122,35 @@ impl<R: UniversalRead> DiskCacheFs<R> {
     }
 }
 
-impl<R> UniversalReadFileOps for DiskCacheFs<R>
+// Deliberately no `UniversalWriteFs` impl: the disk cache is strictly
+// read-only, at the filesystem level as much as at the file level (see the
+// `assert_not_impl_any!` on `DiskCache`). Mutations — creating, removing and
+// appending to files — go straight to the backing storage, whose handle the
+// caller holds anyway to build this one.
+
+/// Make the mirror path unique per open, so concurrently-alive [`DiskCache`]
+/// instances for the same remote path never share (and truncate) each other's
+/// local mirror. This lets callers refresh a file by opening a fresh handle
+/// while the old one is still alive.
+///
+/// The name carries no state across opens: a mirror is truncated when its
+/// [`LocalState`] materializes and removed when its `DiskCache` is dropped.
+pub(super) fn unique_local_path(mut path: PathBuf) -> PathBuf {
+    static NEXT_MIRROR_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
+    // Process id disambiguates processes sharing a local cache dir.
+    path.as_mut_os_string()
+        .push(format!(".{:x}-{id:x}", std::process::id()));
+    path
+}
+
+impl<R> UniversalReadFs for DiskCacheFs<R>
 where
-    R: UniversalRead,
+    R: DiskCacheRemote,
 {
-    type ContextConfig = DiskCacheFsContext<<R::Fs as UniversalReadFileOps>::ContextConfig>;
+    type File = DiskCache<R>;
+    type OpenExtra = DiskCacheFsOpenExtra<<R::Fs as UniversalReadFs>::OpenExtra>;
+    type ContextConfig = DiskCacheFsContext<<R::Fs as UniversalReadFs>::ContextConfig>;
 
     fn from_context(ctx: Self::ContextConfig) -> UioResult<Self> {
         let DiskCacheFsContext { config, remote } = ctx;
@@ -121,36 +167,6 @@ where
     fn exists(&self, path: &Path) -> UioResult<bool> {
         self.remote_fs.exists(path)
     }
-}
-
-// Deliberately no `UniversalWriteFileOps` impl: the disk cache is strictly
-// read-only, at the filesystem level as much as at the file level (see the
-// `assert_not_impl_any!` on `DiskCache`). Mutations — creating, removing and
-// appending to files — go straight to the backing storage, whose handle the
-// caller holds anyway to build this one.
-
-/// Make the mirror path unique per open, so concurrently-alive [`DiskCache`]
-/// instances for the same remote path never share (and truncate) each other's
-/// local mirror. This lets callers refresh a file by opening a fresh handle
-/// while the old one is still alive.
-///
-/// The name carries no state across opens: a mirror is truncated when its
-/// [`LocalState`] materializes and removed when its `DiskCache` is dropped.
-fn unique_local_path(mut path: PathBuf) -> PathBuf {
-    static NEXT_MIRROR_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_MIRROR_ID.fetch_add(1, Ordering::Relaxed);
-    // Process id disambiguates processes sharing a local cache dir.
-    path.as_mut_os_string()
-        .push(format!(".{:x}-{id:x}", std::process::id()));
-    path
-}
-
-impl<R> UniversalReadFs for DiskCacheFs<R>
-where
-    R: DiskCacheRemote,
-{
-    type File = DiskCache<R>;
-    type OpenExtra = DiskCacheFsOpenExtra<<R::Fs as UniversalReadFs>::OpenExtra>;
 
     fn open(
         &self,
@@ -239,12 +255,13 @@ where
         };
 
         let cache = DiskCache::new(
-            self.remote_fs.clone(),
+            self,
             remote_extra,
             path.as_ref(),
             local_path,
             options,
             state,
+            extra.known_etag,
         );
 
         if matches!(populate, Populate::Blocking) {

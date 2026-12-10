@@ -4,13 +4,12 @@ use crate::quantization::DistanceType;
 use crate::quantization::turboquant::encoding::TqVectorExtras;
 use crate::quantization::turboquant::rotation::HadamardRotation;
 use crate::quantization::turboquant::simd::{
-    CODEBOOK_SCALE_SQ_2BIT, CODEBOOK_SCALE_SQ_4BIT, Query1bitSimd, Query2bitSimd, Query4bitSimd,
-    score_1bit_internal, score_2bit_internal, score_2bit_internal_weighted, score_4bit_internal,
-    score_4bit_internal_weighted,
+    CODEBOOK_SCALE_SQ_2BIT, CODEBOOK_SCALE_SQ_4BIT, Query1bitSimd, Query1bitWideSimd,
+    Query2bitSimd, Query4bitSimd, Query8bitSimd, Query16bitSimd, score_1bit_internal,
+    score_2bit_internal, score_2bit_internal_weighted, score_4bit_internal,
+    score_4bit_internal_weighted, score_8bit_internal, score_16bit_internal,
 };
-use crate::quantization::turboquant::{
-    EncodedQueryTQ, EncodedQueryTQData, TQBits, TQMode, TQRotation,
-};
+use crate::quantization::turboquant::{EncodedQueryTQ, EncodedQueryTQData, TQBits, TQMode, TQRotation};
 
 /// Quantize vectors using TurboQuant.
 pub struct TurboQuantizer {
@@ -97,6 +96,11 @@ impl ErrorCorrection {
     }
 }
 
+/// Vectors per sub-run of [`TurboQuantizer::score_precomputed_batch`]: 64
+/// vectors of up to 512 bytes stay in L1 between the kernel pass and the
+/// extras pass.
+const SCORE_SUB_RUN: usize = 64;
+
 impl TurboQuantizer {
     /// Heap memory owned by the quantizer: the rotation tables and, in TQ+
     /// mode, the per-coordinate error-correction vectors. Resident in RAM
@@ -139,6 +143,12 @@ impl TurboQuantizer {
         debug_assert!(
             !(matches!(bits, TQBits::Bits1_5) && rotation_span == TQRotation::Unpadded),
             "Bits1_5 requires TQRotation::Padded",
+        );
+        // The grid widths quantize with a per-vector scale that EC's revert
+        // can't see.
+        debug_assert!(
+            !(bits.grid_max().is_some() && error_correction.is_some()),
+            "{bits:?} does not support TQ+ error correction",
         );
 
         let padded_dim = Self::padded_dim(dim, bits);
@@ -255,6 +265,19 @@ impl TurboQuantizer {
             xm as f32
         });
 
+        // Bits8 / Bits16: scale onto the uniform grid `[−g, g]` by the
+        // vector's own max magnitude — no clipping, and the scale cancels in
+        // the renormalized score (`scaling_factor = l2 / ‖grid values‖`).
+        if let Some(grid_max) = self.bits.grid_max() {
+            let abs_max = buf.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+            if abs_max > 0.0 {
+                let grid_scale = grid_max / abs_max;
+                for v in buf.iter_mut() {
+                    *v *= grid_scale;
+                }
+            }
+        }
+
         // Compute the post-quantization centroid norm for Dot and Cosine so
         // re-normalized scoring can divide by ||c|| instead of sqrt(d).
         //
@@ -295,6 +318,18 @@ impl TurboQuantizer {
     /// stays close to deterministic `sqrt(d)`. We undo EC on each centroid
     /// (`c · D' + M`) before measuring, matching llama-turbo-quant's approach.
     fn compute_centroid_norm(&self, buf: &[f64], scale: f64) -> f32 {
+        if let Some(grid_max) = self.bits.grid_max() {
+            let sq_sum: f64 = buf
+                .iter()
+                .map(|&val| (val * scale).round().clamp(-grid_max, grid_max).powi(2))
+                .sum();
+            // An all-zero vector: any positive norm keeps its score at 0.
+            return if sq_sum > 0.0 {
+                sq_sum.sqrt() as f32
+            } else {
+                1.0
+            };
+        }
         let centroids = self.bits.get_centroids();
         let boundaries = self.bits.get_centroid_boundaries();
         let mut sq_sum = 0.0_f64;
@@ -360,7 +395,17 @@ impl TurboQuantizer {
             DistanceType::L1 => scaling_factor,
         };
 
-        let scale = recovered_l2 / (self.padded_dim as f64).sqrt();
+        let scale = if self.bits.grid_max().is_some() {
+            // Grid values carry a per-vector scale: divide by their own norm.
+            let cn_quant = unpacked.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            if cn_quant > 0.0 {
+                recovered_l2 / cn_quant
+            } else {
+                0.0
+            }
+        } else {
+            recovered_l2 / (self.padded_dim as f64).sqrt()
+        };
         match &self.error_correction {
             // TQ+: stored centroids approximate `X+`; revert EC to recover the
             // rescaled coordinate before applying the length scale.
@@ -378,6 +423,10 @@ impl TurboQuantizer {
 
     pub fn get_padded_dim(&self) -> usize {
         self.padded_dim
+    }
+
+    pub fn bits(&self) -> TQBits {
+        self.bits
     }
 
     /// Undo the rotation applied during quantization on a `padded_dim`-sized
@@ -409,6 +458,8 @@ impl TurboQuantizer {
                 TQBits::Bits1_5 => score_1bit_internal(data_v1, data_v2),
                 TQBits::Bits2 => score_2bit_internal(data_v1, data_v2),
                 TQBits::Bits4 => score_4bit_internal(data_v1, data_v2),
+                TQBits::Bits8 => score_8bit_internal(data_v1, data_v2),
+                TQBits::Bits16 => score_16bit_internal(data_v1, data_v2),
             },
         };
 
@@ -477,6 +528,9 @@ impl TurboQuantizer {
                 score_4bit_internal_weighted(data_v1, data_v2, &ec.d_prime_sq_i16),
                 CODEBOOK_SCALE_SQ_4BIT,
             ),
+            TQBits::Bits8 | TQBits::Bits16 => {
+                unreachable!("{:?} does not support TQ+ error correction", self.bits)
+            }
             TQBits::Bits1 | TQBits::Bits1_5 => {
                 // 1-bit TQ+ ignores `D'²` weighting and `xm`/`mm` corrections (see
                 // doc comment above `score_symmetric_ec`), so the score reduces to
@@ -542,20 +596,22 @@ impl TurboQuantizer {
         // has no downstream benefit here).
         let rotated_f32: Vec<f32> = rotated.iter().map(|&x| x as f32).collect();
 
-        // For TQ+ + Bits1 storage, widen query quantization from the default
-        // 8 bits to the kernel's max of 16. The per-coord `D'` pre-scaling
-        // can push some coords toward the small end of the integer range;
-        // 8 bits loses too much there.
+        // For TQ+ + Bits1 storage, widen the query from 8 to 16 bits: the
+        // per-coord `D'` pre-scaling can push some coords toward the small
+        // end of the integer range, where 8 bits lose too much.
         let use_wide_query =
             self.error_correction.is_some() && matches!(self.bits, TQBits::Bits1 | TQBits::Bits1_5);
         let data = match self.bits {
             TQBits::Bits1 | TQBits::Bits1_5 if use_wide_query => {
-                EncodedQueryTQData::Bits1Wide(Query1bitSimd::<16>::new(&rotated_f32))
+                EncodedQueryTQData::Bits1Wide(Query1bitWideSimd::new(&rotated_f32))
             }
-            TQBits::Bits1 => EncodedQueryTQData::Bits1(Query1bitSimd::new(&rotated_f32)),
-            TQBits::Bits1_5 => EncodedQueryTQData::Bits1(Query1bitSimd::new(&rotated_f32)),
+            TQBits::Bits1 | TQBits::Bits1_5 => {
+                EncodedQueryTQData::Bits1(Query1bitSimd::new(&rotated_f32))
+            }
             TQBits::Bits2 => EncodedQueryTQData::Bits2(Query2bitSimd::new(&rotated_f32)),
             TQBits::Bits4 => EncodedQueryTQData::Bits4(Query4bitSimd::new(&rotated_f32)),
+            TQBits::Bits8 => EncodedQueryTQData::Bits8(Query8bitSimd::new(&rotated_f32)),
+            TQBits::Bits16 => EncodedQueryTQData::Bits16(Query16bitSimd::new(&rotated_f32)),
         };
         EncodedQueryTQ {
             data,
@@ -569,13 +625,95 @@ impl TurboQuantizer {
     /// [`Self::precompute_query`]. Returns an approximate `<query, v>` for Dot
     /// and `cos(θ)` for Cosine.
     pub fn score_precomputed(&self, query: &EncodedQueryTQ, vec: &[u8]) -> f32 {
+        if matches!(self.distance, DistanceType::L1) {
+            return self.score_precomputed_l1(query, vec);
+        }
         let (data_bytes, vector_extras) = self.split_vector(vec);
-        let raw_dot = match &query.data {
-            EncodedQueryTQData::Bits1(q) => q.dotprod(data_bytes),
-            EncodedQueryTQData::Bits1Wide(q) => q.dotprod(data_bytes),
-            EncodedQueryTQData::Bits2(q) => q.dotprod(data_bytes),
-            EncodedQueryTQData::Bits4(q) => q.dotprod(data_bytes),
-        };
+        let raw_dot = Self::raw_dotprod(query, data_bytes);
+        self.score_from_raw_dot(query, raw_dot, &vector_extras)
+    }
+
+    /// Batch counterpart of [`Self::score_precomputed`] for a contiguous run
+    /// of encoded vectors stored `stride` bytes apart — the storage's record
+    /// size, packed codes followed by the extras: scores the vector at
+    /// `data[v * stride..]` into `scores[v]`.  The width's kernel scores the
+    /// whole run in one call (see
+    /// [`crate::turboquant::simd::QuerySimd::dotprod_batch`]), then the
+    /// extras are applied per vector.
+    ///
+    /// # Panics
+    /// Panics if `data` holds fewer than `scores.len()` records of `stride`
+    /// bytes, or `stride` is too short for a record.
+    pub fn score_precomputed_batch(
+        &self,
+        query: &EncodedQueryTQ,
+        data: &[u8],
+        stride: usize,
+        scores: &mut [f32],
+    ) {
+        assert!(
+            data.len() >= scores.len() * stride,
+            "score_precomputed_batch: {} vectors of {stride} bytes don't fit into {} data bytes",
+            scores.len(),
+            data.len(),
+        );
+
+        if matches!(self.distance, DistanceType::L1) {
+            // Dequantizes per vector — nothing to batch.
+            for (v, score) in scores.iter_mut().enumerate() {
+                *score = self.score_precomputed_l1(query, &data[v * stride..(v + 1) * stride]);
+            }
+            return;
+        }
+
+        let extras_len = TqVectorExtras::size_for(self.bits, self.distance, self.mode);
+        let codes_len = stride.checked_sub(extras_len).unwrap_or_else(|| {
+            panic!("score_precomputed_batch: stride {stride} < extras {extras_len}")
+        });
+
+        // Two passes per sub-run — the kernel over the codes, then the extras
+        // — sized so the sub-run's bytes are still in L1 for the second pass;
+        // one pair of passes over a long run would refetch the extras from L2.
+        for (sub_run, scores) in scores.chunks_mut(SCORE_SUB_RUN).enumerate() {
+            let data = &data[sub_run * SCORE_SUB_RUN * stride..];
+            match &query.data {
+                EncodedQueryTQData::Bits1(q) => q.dotprod_batch(data, stride, scores),
+                EncodedQueryTQData::Bits1Wide(q) => q.dotprod_batch(data, stride, scores),
+                EncodedQueryTQData::Bits2(q) => q.dotprod_batch(data, stride, scores),
+                EncodedQueryTQData::Bits4(q) => q.dotprod_batch(data, stride, scores),
+                EncodedQueryTQData::Bits8(q) => q.dotprod_batch(data, stride, scores),
+                EncodedQueryTQData::Bits16(q) => q.dotprod_batch(data, stride, scores),
+            }
+
+            for (v, score) in scores.iter_mut().enumerate() {
+                let extras =
+                    TqVectorExtras::from_bytes(&data[v * stride + codes_len..(v + 1) * stride]);
+                *score = self.score_from_raw_dot(query, *score, &extras);
+            }
+        }
+    }
+
+    /// `Σ query · centroid` over the packed codes, from the bit-width's SIMD
+    /// kernel.
+    fn raw_dotprod(query: &EncodedQueryTQ, codes: &[u8]) -> f32 {
+        match &query.data {
+            EncodedQueryTQData::Bits1(q) => q.dotprod(codes),
+            EncodedQueryTQData::Bits1Wide(q) => q.dotprod(codes),
+            EncodedQueryTQData::Bits2(q) => q.dotprod(codes),
+            EncodedQueryTQData::Bits4(q) => q.dotprod(codes),
+            EncodedQueryTQData::Bits8(q) => q.dotprod(codes),
+            EncodedQueryTQData::Bits16(q) => q.dotprod(codes),
+        }
+    }
+
+    /// Turn the raw codebook dot product of one vector into its score for
+    /// every distance but L1, using the extras stored alongside its codes.
+    fn score_from_raw_dot(
+        &self,
+        query: &EncodedQueryTQ,
+        raw_dot: f32,
+        vector_extras: &TqVectorExtras<'_>,
+    ) -> f32 {
         // TQ+: SIMD raw_dot ≈ ⟨Q · D', X+⟩; add `qm = ⟨Q, M⟩` to recover
         // ⟨Q, rescaled_v⟩, which is the quantity the existing arms expect.
         let dot = raw_dot + query.ec_correction;
@@ -595,19 +733,23 @@ impl TurboQuantizer {
                 let query_l2 = query.l2_norm.unwrap_or(1.0);
                 query_l2 * query_l2 + l2 * l2 - 2.0 * dot * scaling_factor
             }
-            DistanceType::L1 => {
-                let mut deq_v: Vec<f64> = self.dequantize(vec);
-                self.apply_inverse_rotation(deq_v.as_mut_slice());
-                query
-                    .query
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .zip(deq_v.iter())
-                    .map(|(&q, &v)| (f64::from(q) - v).abs() as f32)
-                    .sum()
-            }
+            DistanceType::L1 => unreachable!("L1 is scored by `score_precomputed_l1`"),
         }
+    }
+
+    /// L1 distance: dequantize the vector and compare it with the original
+    /// query coordinate by coordinate.
+    fn score_precomputed_l1(&self, query: &EncodedQueryTQ, vec: &[u8]) -> f32 {
+        let mut deq_v: Vec<f64> = self.dequantize(vec);
+        self.apply_inverse_rotation(deq_v.as_mut_slice());
+        query
+            .query
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(deq_v.iter())
+            .map(|(&q, &v)| (f64::from(q) - v).abs() as f32)
+            .sum()
     }
 }
 
@@ -705,7 +847,7 @@ mod tests {
     #[test]
     fn quantize_extreme_values() {
         for &dim in &[127, 128, 513] {
-            for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+            for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
                 let tq = make_tq(dim, bits, DistanceType::Cosine);
                 let mut buf = vec![0.0f64; tq.padded_dim];
                 let n_centroids = 1u8 << bits.bit_size();
@@ -730,7 +872,7 @@ mod tests {
     #[test]
     fn quantize_output_byte_length() {
         let dims = [64, 128, 300, 384, 512, 768, 1024, 1536];
-        let bit_widths = [TQBits::Bits1, TQBits::Bits2, TQBits::Bits4];
+        let bit_widths = [TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4];
 
         for &bits in &bit_widths {
             for &dim in &dims {
@@ -757,7 +899,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(123);
 
-        for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+        for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
             for &dim in &[127, 128, 300, 513, 768] {
                 let tq = make_tq(dim, bits, DistanceType::Cosine);
                 let mut buf = vec![0.0f64; tq.padded_dim];
@@ -774,7 +916,7 @@ mod tests {
     /// middle boundary region (centroids are symmetric around 0).
     #[test]
     fn quantize_zero_vector() {
-        for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+        for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
             let n_centroids = 1u8 << bits.bit_size();
             // For symmetric centroids around 0, zero maps to either of the two
             // middle indices. With boundaries being midpoints of consecutive
@@ -814,7 +956,7 @@ mod tests {
         let odd_dims = [3, 50, 127, 700, 1025];
 
         for &dim in &odd_dims {
-            for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+            for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
                 let tq = make_tq(dim, bits, DistanceType::Cosine);
                 let n_centroids = 1u8 << bits.bit_size();
                 let vec: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
@@ -848,7 +990,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(321);
 
-        for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+        for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
             let centroids = bits.get_centroids();
             let n_centroids = 1u8 << bits.bit_size();
 
@@ -1235,7 +1377,7 @@ mod tests {
     /// centroid values exercise the bit-packing boundaries.
     #[test]
     fn pack_unpack_vector_uniform_indices() {
-        for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
+        for &bits in &[TQBits::Bits1, TQBits::Bits1_5, TQBits::Bits2, TQBits::Bits4] {
             let centroids = bits.get_centroids();
             let max_idx = (1u8 << bits.bit_size()) - 1;
 
@@ -1272,6 +1414,8 @@ mod tests {
     fn unpadded_rotation_keeps_padding_zero() {
         let mut rng = StdRng::seed_from_u64(42);
 
+        // `Bits1_5` is absent: it rotates into its x1.5 padding, so
+        // `TurboQuantizer::new` requires `TQRotation::Padded` for it.
         for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
             // All odd, so every bit width gets a non-empty padding tail.
             for &dim in &[3usize, 7, 127, 513, 1025] {
@@ -1304,8 +1448,11 @@ mod tests {
     fn unpadded_rotation_matches_padded_for_padding_free_dims() {
         let mut rng = StdRng::seed_from_u64(7);
 
+        // `Bits1_5` is absent: it rotates into its x1.5 padding, so
+        // `TurboQuantizer::new` requires `TQRotation::Padded` for it — and it has
+        // no padding-free dims anyway, since `padded_dim(8)` is 16.
         for &bits in &[TQBits::Bits1, TQBits::Bits2, TQBits::Bits4] {
-            // Multiples of 8 are padding-free for every supported bit width.
+            // Multiples of 8 are padding-free for these bit widths.
             for &dim in &[8usize, 64, 128, 512] {
                 for &distance in &[DistanceType::Dot, DistanceType::Cosine] {
                     let padded = make_tq(dim, bits, distance);
@@ -1451,8 +1598,11 @@ mod tests {
     /// antipodal negative, and a non-trivial gap between the two.
     #[rstest::rstest]
     #[case::bits1(TQBits::Bits1)]
+    #[case::bits1_5(TQBits::Bits1_5)]
     #[case::bits2(TQBits::Bits2)]
     #[case::bits4(TQBits::Bits4)]
+    #[case::bits8(TQBits::Bits8)]
+    #[case::bits16(TQBits::Bits16)]
     fn score_precomputed_dispatches_all_bit_widths(#[case] bits: TQBits) {
         let dim = 512;
 
@@ -1495,6 +1645,94 @@ mod tests {
                 gap > ref_mag,
                 "score spread too small for {bits:?}/{distance:?}: self={self_score}, anti={anti_score}",
             );
+        }
+    }
+
+    /// `score_precomputed_batch` must reproduce per-vector `score_precomputed`
+    /// bit-exactly for every bit width, distance, and mode, across run sizes
+    /// that hit every kernel path (single vector, partial group, full runs).
+    #[rstest::rstest]
+    #[case(TQBits::Bits1)]
+    #[case(TQBits::Bits1_5)]
+    #[case(TQBits::Bits2)]
+    #[case(TQBits::Bits4)]
+    #[case(TQBits::Bits8)]
+    #[case(TQBits::Bits16)]
+    fn score_precomputed_batch_matches_single(#[case] bits: TQBits) {
+        // 200 dims: the 4-bit kernels see a partial trailing block.
+        let dim = 200;
+        let count = 100;
+
+        for &distance in &[
+            DistanceType::Dot,
+            DistanceType::Cosine,
+            DistanceType::L2,
+            DistanceType::L1,
+        ] {
+            for &mode in &[TQMode::Normal, TQMode::Plus] {
+                // The grid widths have no TQ+ mode.
+                if mode == TQMode::Plus && bits.grid_max().is_some() {
+                    continue;
+                }
+                let mut rng = StdRng::seed_from_u64(0xBA7C4);
+                let padded_dim = TurboQuantizer::padded_dim(dim, bits);
+                let error_correction = match mode {
+                    TQMode::Normal => None,
+                    TQMode::Plus => Some(ErrorCorrection::new(
+                        (0..padded_dim)
+                            .map(|_| rng.random_range(-0.1..0.1))
+                            .collect(),
+                        (0..padded_dim)
+                            .map(|_| rng.random_range(0.9..1.1))
+                            .collect(),
+                    )),
+                };
+                let tq = TurboQuantizer::new(
+                    dim,
+                    bits,
+                    mode,
+                    distance,
+                    TQRotation::Padded,
+                    error_correction,
+                );
+
+                let mut buf = vec![0.0f64; tq.padded_dim];
+                let mut data = Vec::new();
+                for _ in 0..count {
+                    let v = match distance {
+                        DistanceType::Cosine => normalize_vector(&random_vector(dim, &mut rng)),
+                        DistanceType::Dot | DistanceType::L1 | DistanceType::L2 => {
+                            random_vector(dim, &mut rng)
+                        }
+                    };
+                    data.extend_from_slice(&tq.quantize(&v, &mut buf));
+                }
+
+                // Every record `quantize` produced has the same length.
+                let stride = data.len() / count;
+                let query = tq.precompute_query(&random_vector(dim, &mut rng));
+
+                let single: Vec<f32> = (0..count)
+                    .map(|v| tq.score_precomputed(&query, &data[v * stride..(v + 1) * stride]))
+                    .collect();
+
+                for run_len in [1, 7, count] {
+                    let mut batched = vec![0.0f32; count];
+                    for (run_idx, scores) in batched.chunks_mut(run_len).enumerate() {
+                        let start = run_idx * run_len * stride;
+                        tq.score_precomputed_batch(
+                            &query,
+                            &data[start..start + scores.len() * stride],
+                            stride,
+                            scores,
+                        );
+                    }
+                    assert_eq!(
+                        single, batched,
+                        "batch mismatch for {bits:?}/{distance:?}/{mode:?} at run_len {run_len}",
+                    );
+                }
+            }
         }
     }
 }

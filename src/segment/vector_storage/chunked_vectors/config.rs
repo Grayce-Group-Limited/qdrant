@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::universal_io::{
-    UniversalIoError, UniversalReadFs, read_json_via, read_whole_via,
+    UioResult, UniversalIoError, UniversalReadFs, UniversalWriteFs, read_json_via, read_whole_via,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::segment::common::operation_error::OperationResult;
+use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::segment::vector_storage::common::CHUNK_SIZE;
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const STATUS_FILE_NAME: &str = "status.dat";
@@ -14,8 +15,8 @@ pub(super) const MMAP_CHUNKS_PATTERN_START: &str = "chunk_";
 // TODO: rename for other storages?
 pub(super) const MMAP_CHUNKS_PATTERN_END: &str = ".mmap";
 
-/// Contents of the status file: the number of stored vectors, mapped writable
-/// and updated in place by [`ChunkedVectors`](super::ChunkedVectors).
+/// Contents of the status file: the number of stored vectors, updated in
+/// place by the writers.
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct Status {
@@ -29,8 +30,129 @@ pub(super) struct ChunkedVectorsConfig {
     pub(super) chunk_size_bytes: usize,
     pub(super) chunk_size_vectors: usize,
     pub(super) dim: usize,
-    #[serde(default)]
-    pub(super) populate: Option<bool>,
+}
+
+/// One chunk's share of a run of vectors.
+pub(super) struct RunPart {
+    pub chunk_idx: usize,
+    /// Where the part starts within its chunk, in elements.
+    pub element_offset: usize,
+    /// Vectors in the part.
+    pub count: usize,
+}
+
+impl ChunkedVectorsConfig {
+    pub fn get_chunk_index(&self, key: usize) -> usize {
+        key / self.chunk_size_vectors
+    }
+
+    /// Split the run of `count` vectors at `key` into one part per chunk it
+    /// covers, in order.
+    ///
+    /// Always yields at least one part, so an empty run still resolves to a
+    /// position.
+    pub fn split_run(&self, key: usize, count: usize) -> RunParts<'_> {
+        let parts = match count {
+            0 => 1,
+            count => self.get_chunk_index(key + count - 1) - self.get_chunk_index(key) + 1,
+        };
+
+        RunParts {
+            config: self,
+            key,
+            left: count,
+            parts,
+        }
+    }
+}
+
+/// Iterator of [`ChunkedVectorsConfig::split_run`].
+pub(super) struct RunParts<'a> {
+    config: &'a ChunkedVectorsConfig,
+    key: usize,
+    left: usize,
+    parts: usize,
+}
+
+impl Iterator for RunParts<'_> {
+    type Item = RunPart;
+
+    fn next(&mut self) -> Option<RunPart> {
+        self.parts = self.parts.checked_sub(1)?;
+
+        let in_chunk = self.key % self.config.chunk_size_vectors;
+        let part = RunPart {
+            chunk_idx: self.key / self.config.chunk_size_vectors,
+            element_offset: in_chunk * self.config.dim,
+            count: self.left.min(self.config.chunk_size_vectors - in_chunk),
+        };
+
+        self.key += part.count;
+        self.left -= part.count;
+
+        Some(part)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.parts, Some(self.parts))
+    }
+}
+
+impl ExactSizeIterator for RunParts<'_> {}
+
+/// Load the stored config, or create it (and its file) on first open.
+pub(super) fn ensure_config<T, Fs>(
+    fs: &Fs,
+    directory: &Path,
+    dim: usize,
+) -> OperationResult<ChunkedVectorsConfig>
+where
+    Fs: UniversalWriteFs,
+{
+    let config_file = config_file(directory);
+    match load_config(fs, &config_file) {
+        Ok(Some(config)) => {
+            if config.dim == dim {
+                Ok(config)
+            } else {
+                Err(OperationError::service_error(format!(
+                    "Wrong configuration in {}: expected {}, found {dim}",
+                    config_file.display(),
+                    config.dim,
+                )))
+            }
+        }
+        Ok(None) => create_config::<T>(fs, &config_file, dim),
+        Err(e) => {
+            log::error!("Failed to deserialize config file {config_file:?}: {e}");
+            create_config::<T>(fs, &config_file, dim)
+        }
+    }
+}
+
+fn create_config<T>(
+    fs: &impl UniversalWriteFs,
+    config_file: &Path,
+    dim: usize,
+) -> OperationResult<ChunkedVectorsConfig> {
+    if dim == 0 {
+        return Err(OperationError::service_error(
+            "The vector's dimension cannot be 0",
+        ));
+    }
+
+    let chunk_size_bytes = CHUNK_SIZE;
+    let vector_size_bytes = dim * std::mem::size_of::<T>();
+    let chunk_size_vectors = chunk_size_bytes / vector_size_bytes;
+    let corrected_chunk_size_bytes = chunk_size_vectors * vector_size_bytes;
+
+    let config = ChunkedVectorsConfig {
+        chunk_size_bytes: corrected_chunk_size_bytes,
+        chunk_size_vectors,
+        dim,
+    };
+    fs.atomic_save(config_file, &serde_json::to_vec(&config)?)?;
+    Ok(config)
 }
 
 pub(super) fn config_file(directory: &Path) -> PathBuf {
@@ -58,7 +180,7 @@ pub(super) fn load_config<Fs: UniversalReadFs>(
 pub(super) fn read_status_len<Fs: UniversalReadFs>(
     fs: &Fs,
     status_file: &Path,
-) -> OperationResult<usize> {
+) -> UioResult<usize> {
     let needed = std::mem::size_of::<usize>();
     let len = read_whole_via(fs, status_file, |bytes| {
         let head = bytes.get(..needed).ok_or_else(|| {

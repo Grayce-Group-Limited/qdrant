@@ -1,4 +1,5 @@
 mod append;
+mod async_io;
 mod file_ops;
 mod open_extra;
 mod pipeline;
@@ -7,8 +8,10 @@ mod write;
 
 use std::fmt;
 
-pub use append::UniversalAppend;
-pub use file_ops::{CachedReadFs, UniversalReadFileOps, UniversalReadFs, UniversalWriteFileOps};
+pub use append::{UniversalAppend, UniversalAppendFs};
+pub(crate) use async_io::read_from_via_read_bytes;
+pub use async_io::{ChunkSink, UniversalReadAsync, UniversalReadFsAsync, UniversalWriteFsAsync};
+pub use file_ops::{CachedReadFs, UniversalReadFs, UniversalWriteFs};
 pub use open_extra::OpenExtra;
 pub use pipeline::{OwnedPipeline, ReadPipeline};
 pub use read::UniversalRead;

@@ -1,5 +1,6 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::types::PointOffsetType;
+use std::sync::atomic::AtomicBool;
+
+use crate::common::types::{PointOffsetType, ScoredPointOffset};
 use crate::common::universal_io::UserData;
 
 use super::super::full_text_index_read::{FullTextIndexRead, default_check_match_batch};
@@ -8,6 +9,7 @@ use super::super::inverted_index::{InvertedIndex, ParsedQuery, TokenId};
 use super::super::tokenizers::Tokenizer;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::index::TextIndexParams;
+use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
 use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
 use crate::segment::index::payload_config::StorageType;
 use crate::segment::types::{FieldCondition, PayloadKeyType};
@@ -21,11 +23,10 @@ use crate::segment::types::{FieldCondition, PayloadKeyType};
 ///
 /// [`MutableFullTextIndex`]: super::MutableFullTextIndex
 /// [`ReadOnlyAppendableFullTextIndex`]: super::read_only::ReadOnlyAppendableFullTextIndex
-pub(in crate::segment::index::field_index::full_text_index) struct MutableFullTextIndexInner {
-    pub(in crate::segment::index::field_index::full_text_index) inverted_index:
-        MutableInvertedIndex,
-    pub(in crate::segment::index::field_index::full_text_index) config: TextIndexParams,
-    pub(in crate::segment::index::field_index::full_text_index) tokenizer: Tokenizer,
+pub struct MutableFullTextIndexInner {
+    pub inverted_index: MutableInvertedIndex,
+    pub config: TextIndexParams,
+    pub tokenizer: Tokenizer,
 }
 
 impl FullTextIndexRead for MutableFullTextIndexInner {
@@ -43,6 +44,10 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
         self.inverted_index.points_count()
     }
 
+    fn document_count(&self) -> usize {
+        self.inverted_index.document_count()
+    }
+
     fn values_count(&self, point_id: PointOffsetType) -> usize {
         self.inverted_index.values_count(point_id)
     }
@@ -51,31 +56,54 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
         self.inverted_index.values_is_empty(point_id)
     }
 
+    fn doc_len_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        f: impl FnMut(usize, Option<u32>),
+    ) -> OperationResult<()> {
+        self.inverted_index.doc_len_batch(point_ids, f)
+    }
+
+    fn posting_len(&self, token_id: TokenId) -> OperationResult<Option<usize>> {
+        self.inverted_index.get_posting_len(token_id)
+    }
+
+    fn score_bm25(
+        &self,
+        query: &Bm25Query,
+        accept: &Bm25Accept<'_>,
+        limit: usize,
+        is_stopped: &AtomicBool,
+    ) -> OperationResult<Vec<ScoredPointOffset>> {
+        self.inverted_index
+            .score_bm25(query, accept, limit, is_stopped)
+    }
+
+    fn total_tokens(&self) -> Option<u64> {
+        self.inverted_index.total_tokens()
+    }
+
     fn for_each_token_id<'a, U: UserData>(
         &self,
         iter: impl Iterator<Item = (U, &'a str)>,
-        hw_counter: &HardwareCounterCell,
         f: impl FnMut(U, Option<TokenId>),
     ) -> OperationResult<()> {
-        self.inverted_index.for_each_token_id(iter, hw_counter, f)
+        self.inverted_index.for_each_token_id(iter, f)
     }
 
     fn filter_query<'a>(
         &'a self,
         query: ParsedQuery,
-        hw_counter: &'a HardwareCounterCell,
     ) -> OperationResult<Box<dyn Iterator<Item = PointOffsetType> + 'a>> {
-        self.inverted_index.filter(query, hw_counter)
+        self.inverted_index.filter(query)
     }
 
     fn estimate_query_cardinality(
         &self,
         query: &ParsedQuery,
         condition: &FieldCondition,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<CardinalityEstimation> {
-        self.inverted_index
-            .estimate_cardinality(query, condition, hw_counter)
+        self.inverted_index.estimate_cardinality(query, condition)
     }
 
     fn check_match(&self, query: &ParsedQuery, point_id: PointOffsetType) -> OperationResult<bool> {
@@ -111,7 +139,7 @@ impl FullTextIndexRead for MutableFullTextIndexInner {
         self.inverted_index.ram_usage_bytes()
     }
 
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         false
     }
 }

@@ -1,24 +1,22 @@
-// Modified for grayce/entity-linking: the open takes the storage type's mmap advice. See
-// provenance/README.md.
-
 use std::path::Path;
 
 use crate::common::bitvec::BitVec;
 use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitslice::StoredBitSlice;
-use crate::common::universal_io::{
-    CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs,
-};
+use crate::common::universal_io::{CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs};
 
 use super::ReadOnlyImmutableDenseVectorStorage;
 use crate::segment::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::primitive::PrimitiveVectorElement;
+use crate::segment::index::hnsw_index::HnswGraph;
 use crate::segment::types::Distance;
+use crate::segment::vector_storage::dense::appendable_dense_vector_storage::DELETED_DIR_PATH;
 use crate::segment::vector_storage::dense::dense_vector_storage::{DELETED_PATH, VECTORS_PATH};
 use crate::segment::vector_storage::dense::immutable_dense_vectors::{
     ImmutableDenseVectorData, deleted_mmap_data_start,
 };
+use crate::segment::vector_storage::graph_vectors::GraphVectors;
 
 /// Read-only mmap options: never writable, lazily paged, nothing populated.
 fn bitslice_open_options(populate: Populate) -> OpenOptions {
@@ -30,7 +28,9 @@ fn bitslice_open_options(populate: Populate) -> OpenOptions {
     }
 }
 
-impl<T: PrimitiveVectorElement, S: UniversalRead> ReadOnlyImmutableDenseVectorStorage<T, S> {
+impl<T: PrimitiveVectorElement, S: UniversalRead>
+    ReadOnlyImmutableDenseVectorStorage<ImmutableDenseVectorData<T, S>>
+{
     /// Schedule background prefetch of the files [`Self::open`] will read.
     ///
     /// Absent files are skipped rather than reported: the subsequent open is
@@ -39,35 +39,31 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ReadOnlyImmutableDenseVectorSt
         fs: &impl CachedReadFs<File = S>,
         path: &Path,
         populate: Populate,
-        advice: AdviceSetting,
     ) -> OperationResult<()> {
         // Vectors
-        ImmutableDenseVectorData::<T, S>::preopen(fs, &path.join(VECTORS_PATH), populate, advice)?;
+        ImmutableDenseVectorData::<T, S>::preopen(fs, &path.join(VECTORS_PATH), populate)?;
 
         // Deleted flags
-        fs.schedule_prefetch(
+        fs.schedule_open(
             &path.join(DELETED_PATH),
             Some(bitslice_open_options(Populate::PreferBackground)),
             None,
-        )?;
+        );
 
         Ok(())
     }
 
     /// Open the read-only counterpart of the immutable dense storage at `path`,
     /// threading every file open through `fs`; reads the existing layout but
-    /// creates and writes nothing. `populate` warms the vector data; `advice` is the storage
-    /// type's mmap advice for it.
+    /// creates and writes nothing. `populate` warms the vector data.
     pub fn open(
         fs: &impl UniversalReadFs<File = S>,
         path: &Path,
         dim: usize,
         distance: Distance,
         populate: Populate,
-        advice: AdviceSetting,
     ) -> OperationResult<Self> {
-        let vectors =
-            ImmutableDenseVectorData::open(fs, &path.join(VECTORS_PATH), dim, populate, advice)?;
+        let vectors = ImmutableDenseVectorData::open(fs, &path.join(VECTORS_PATH), dim, populate)?;
         let deleted = open_deleted_flags::<S>(fs, &path.join(DELETED_PATH), vectors.num_vectors)?;
 
         Ok(Self {
@@ -76,6 +72,29 @@ impl<T: PrimitiveVectorElement, S: UniversalRead> ReadOnlyImmutableDenseVectorSt
             distance,
             populate,
         })
+    }
+}
+
+impl<T: PrimitiveVectorElement, S: UniversalRead>
+    ReadOnlyImmutableDenseVectorStorage<GraphVectors<T, S>>
+{
+    pub fn open_graph(
+        fs: &impl UniversalReadFs<File = S>,
+        path: &Path,
+        graph: HnswGraph<S>,
+        dim: usize,
+        distance: Distance,
+    ) -> OperationResult<Self> {
+        Ok(Self {
+            populate: Populate::from(!graph.is_cold()),
+            vectors: GraphVectors::new(graph, dim)?,
+            deleted: InMemoryBitvecFlags::open::<S>(fs, &path.join(DELETED_DIR_PATH))?,
+            distance,
+        })
+    }
+
+    pub fn hnsw_graph(&self) -> HnswGraph<S> {
+        self.vectors.graph().clone()
     }
 }
 

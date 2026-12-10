@@ -1,21 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::common::universal_io::UniversalRead;
-use crate::segment::common::operation_error::{OperationError, OperationResult};
-use crate::segment::segment::update_only::UpdateOnlySegment;
+use crate::common::universal_io::UniversalReadFsAsync;
 use parking_lot::RwLock;
+use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::segment::segment::update_only::LookupSegment;
 use uuid::Uuid;
 
 /// In-memory inventory of the segments a writer updates, keyed by segment
 /// UUID, with at most one — the appendable one — as the write target.
-pub(crate) struct UpdateOnlySegmentHolder<S: UniversalRead + 'static> {
-    by_uuid: HashMap<Uuid, Arc<RwLock<UpdateOnlySegment<S>>>>,
+pub(crate) struct LookupSegmentHolder<Fs: UniversalReadFsAsync + 'static> {
+    by_uuid: HashMap<Uuid, Arc<RwLock<LookupSegment<Fs>>>>,
     /// UUID of the single segment that accepts appends.
     write_target: Option<Uuid>,
 }
 
-impl<S: UniversalRead + 'static> Default for UpdateOnlySegmentHolder<S> {
+impl<Fs: UniversalReadFsAsync> Default for LookupSegmentHolder<Fs> {
     fn default() -> Self {
         Self {
             by_uuid: HashMap::new(),
@@ -24,9 +24,10 @@ impl<S: UniversalRead + 'static> Default for UpdateOnlySegmentHolder<S> {
     }
 }
 
-impl<S: UniversalRead + 'static> UpdateOnlySegmentHolder<S> {
-    pub(crate) fn insert(&mut self, uuid: Uuid, segment: UpdateOnlySegment<S>) {
-        if segment.is_appendable() {
+impl<Fs: UniversalReadFsAsync> LookupSegmentHolder<Fs> {
+    /// A non-`writable` segment (claimed by a rebuild) never becomes the target.
+    pub(crate) fn insert(&mut self, uuid: Uuid, segment: LookupSegment<Fs>, writable: bool) {
+        if segment.appendable && writable {
             self.write_target = Some(uuid);
         }
         self.by_uuid.insert(uuid, Arc::new(RwLock::new(segment)));
@@ -36,33 +37,23 @@ impl<S: UniversalRead + 'static> UpdateOnlySegmentHolder<S> {
         self.by_uuid.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_uuid.is_empty()
-    }
-
     /// Every segment, paired with its UUID. Order is unspecified.
     pub(crate) fn iter(
         &self,
-    ) -> impl Iterator<Item = (Uuid, &Arc<RwLock<UpdateOnlySegment<S>>>)> + '_ {
+    ) -> impl Iterator<Item = (Uuid, &Arc<RwLock<LookupSegment<Fs>>>)> + '_ {
         self.by_uuid.iter().map(|(uuid, segment)| (*uuid, segment))
     }
 
-    pub(crate) fn get(&self, uuid: &Uuid) -> Option<&Arc<RwLock<UpdateOnlySegment<S>>>> {
-        self.by_uuid.get(uuid)
+    /// The segment `uuid` names; an error when the holder has no such segment,
+    /// which can only mean it changed under a batch in flight.
+    pub(crate) fn get(&self, uuid: Uuid) -> OperationResult<&Arc<RwLock<LookupSegment<Fs>>>> {
+        self.by_uuid.get(&uuid).ok_or_else(|| {
+            OperationError::service_error(format!("Segment {uuid} disappeared mid-batch"))
+        })
     }
 
     /// UUID of the single segment that accepts appends, if one exists.
     pub(crate) fn write_target_uuid(&self) -> Option<Uuid> {
         self.write_target
-    }
-
-    /// The single segment that accepts appends; an error when none exists.
-    pub(crate) fn write_target(&self) -> OperationResult<&Arc<RwLock<UpdateOnlySegment<S>>>> {
-        self.write_target
-            .as_ref()
-            .and_then(|uuid| self.by_uuid.get(uuid))
-            .ok_or_else(|| {
-                OperationError::service_error("No appendable segment exists, expected exactly one")
-            })
     }
 }

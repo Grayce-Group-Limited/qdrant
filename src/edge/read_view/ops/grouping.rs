@@ -1,4 +1,8 @@
-use crate::segment::common::operation_error::OperationResult;
+use ahash::AHashMap;
+use crate::common::ambient;
+use crate::common::reason::Reason;
+use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::segment::types::{ScoredPoint, WithVector};
 pub use crate::shard::grouping::Group;
 use crate::shard::grouping::{GroupByDriver, RequestBudget};
 use crate::shard::query::{self, ShardQueryRequest};
@@ -8,13 +12,20 @@ use crate::edge::requests::GroupRequest;
 
 impl<H: ReadSegmentHandle> EdgeReadView<H> {
     pub(crate) fn query_groups(&self, request: GroupRequest) -> OperationResult<Vec<Group>> {
+        self.check_stopped()?;
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let GroupRequest {
             query,
             group_by,
             groups,
             group_size,
         } = request;
-        let query = ShardQueryRequest::from(query);
+        let mut query = ShardQueryRequest::from(query);
+
+        // Groups are enriched with the user-requested payload and vectors at the end,
+        // so candidates are fetched bare.
+        let with_payload = query.with_payload.clone();
+        let with_vector = std::mem::replace(&mut query.with_vector, WithVector::Bool(false));
 
         let order = query::query_result_order(query.query.as_ref(), |vector_name| {
             self.config.get_distance(vector_name)
@@ -30,11 +41,47 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         );
 
         while let Some(request) = driver.next_request() {
+            self.check_stopped()?;
             let points = self.query(request)?;
             driver.add_points(&points);
         }
 
-        Ok(driver.distill())
+        let mut groups = driver.distill();
+
+        let bare_points: AHashMap<_, _> = groups
+            .iter()
+            .flat_map(|group| &group.hits)
+            .map(|hit| {
+                let point = ScoredPoint {
+                    payload: None,
+                    vector: None,
+                    ..hit.clone()
+                };
+                (hit.id, point)
+            })
+            .collect();
+        let [enriched_points] = self
+            .fill_with_payload_or_vectors(
+                vec![bare_points.into_values().collect()],
+                with_payload,
+                with_vector,
+            )?
+            .try_into()
+            .map_err(|unconverted: Vec<_>| {
+                OperationError::service_error(format!(
+                    "expected single result after filling payload/vectors, got {}",
+                    unconverted.len(),
+                ))
+            })?;
+        let enriched_points: AHashMap<_, _> = enriched_points
+            .into_iter()
+            .map(|point| (point.id, point))
+            .collect();
+        groups
+            .iter_mut()
+            .for_each(|group| group.hydrate_from(&enriched_points));
+
+        Ok(groups)
     }
 }
 
@@ -42,6 +89,7 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 mod tests {
     use crate::segment::data_types::groups::GroupId;
     use crate::segment::data_types::vectors::{NamedQuery, VectorInternal};
+    use crate::segment::types::{Payload, WithPayloadInterface};
     use crate::shard::query::ScoringQuery;
     use crate::shard::query::query_enum::QueryEnum;
 
@@ -90,6 +138,47 @@ mod tests {
         assert_eq!(groups[1].key, GroupId::from("a"));
         for g in &groups {
             assert_eq!(g.hits.len(), 2);
+        }
+    }
+
+    #[test]
+    fn group_hits_carry_requested_payload_and_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = crate::edge::EdgeShard::new(dir.path(), test_config()).unwrap();
+        let mut points = vec![point_with_group(1, "a"), point_with_group(2, "b")];
+        for point in &mut points {
+            let extra = serde_json::json!({ "extra": 1 });
+            point
+                .payload
+                .as_mut()
+                .unwrap()
+                .merge(&Payload::from(extra.as_object().unwrap().clone()));
+        }
+        upsert(&shard, points);
+
+        let group = |with_payload: bool, with_vector: bool| {
+            let mut query = base_query();
+            query.with_payload = WithPayloadInterface::Bool(with_payload);
+            query.with_vector = WithVector::Bool(with_vector);
+            shard
+                .query_groups(GroupRequest::new(query, "group".parse().unwrap(), 2, 1))
+                .unwrap()
+        };
+
+        let groups = group(true, true);
+        assert_eq!(groups.len(), 2);
+        for hit in groups.iter().flat_map(|group| &group.hits) {
+            let payload = hit.payload.as_ref().unwrap();
+            assert!(payload.0.contains_key("group"));
+            assert!(payload.0.contains_key("extra"));
+            assert!(hit.vector.is_some());
+        }
+
+        let groups = group(false, false);
+        assert_eq!(groups.len(), 2);
+        for hit in groups.iter().flat_map(|group| &group.hits) {
+            assert!(hit.payload.is_none());
+            assert!(hit.vector.is_none());
         }
     }
 

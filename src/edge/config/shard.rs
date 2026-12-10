@@ -6,12 +6,13 @@ use std::path::Path;
 use crate::common::fs::{atomic_save_json, read_json};
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::types::{
-    Distance, HnswConfig, PayloadStorageType, QuantizationConfig, SegmentConfig, VectorName,
-    VectorNameBuf,
+    Distance, HnswConfig, Memory, PayloadStorageType, QuantizationConfig, SegmentConfig,
+    VectorName, VectorNameBuf,
 };
-use crate::shard::operations::optimization::OptimizerThresholds;
-use crate::wal::WalOptions;
 use serde::{Deserialize, Serialize};
+use crate::shard::operations::optimization::OptimizerThresholds;
+use crate::shard::optimizers::config::DenseVectorOptimizerConfig;
+use crate::wal::WalOptions;
 
 use super::optimizers::EdgeOptimizersConfig;
 use super::vectors::{EdgeSparseVectorParams, EdgeVectorParams};
@@ -33,10 +34,24 @@ pub(crate) const EDGE_CONFIG_FILE: &str = "edge_config.json";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct EdgeConfig {
-    /// If true, payload is stored on disk (mmap); otherwise in RAM. Same as `CollectionParams::on_disk_payload`.
-    /// `None` defaults to on-disk, see [`EdgeConfig::on_disk_payload`].
+    /// Deprecated: use `payload_memory` instead.
+    /// If true, payload is stored on disk (mmap); otherwise in RAM. Same as
+    /// `CollectionParams::on_disk_payload`. `None` defaults to on-disk when
+    /// `payload_memory` is also unset — see [`EdgeConfig::payload_memory_placement`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[deprecated(since = "1.19.0", note = "Use `payload_memory` instead")]
     pub on_disk_payload: Option<bool>,
+    /// Memory placement of the payload storage. Overrides the deprecated
+    /// `on_disk_payload` flag if both are set. `pinned` is not supported for
+    /// payload storage (defensively mapped to `cached`). Default: `cold`
+    /// (`cached` if `on_disk_payload` is set to false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_memory: Option<Memory>,
+    /// Memory placement of the point id tracker in non-appendable segments.
+    /// Unset means the deployment default (`pinned`, or `cold` in
+    /// serverless-compatible mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_tracker_memory: Option<Memory>,
     /// Dense vector params per vector name.
     #[serde(default)]
     pub vectors: HashMap<VectorNameBuf, EdgeVectorParams>,
@@ -48,7 +63,7 @@ pub struct EdgeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hnsw_config: Option<HnswConfig>,
     /// Global quantization config for all vectors
-    /// Per-vector override in in `vectors[].quantization_config`
+    /// Per-vector override in `vectors[].quantization_config`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantization_config: Option<QuantizationConfig>,
     /// `None` defaults to [`EdgeOptimizersConfig::default`], see [`EdgeConfig::optimizers`].
@@ -59,10 +74,19 @@ pub struct EdgeConfig {
     /// where the default segment size is too large.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_options: Option<WalOptions>,
+    /// Whether updates are written to a WAL. `None` means enabled. Fixed when the shard is
+    /// created: loading with a different value fails.
+    ///
+    /// Without a WAL, updates are durable only once [`EdgeShard::flush`](crate::EdgeShard::flush)
+    /// returns; a crash loses every update since the last flush. `wal_options` is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_enabled: Option<bool>,
     /// Number of threads in the shard's search thread pool. The pool executes per-segment reads
     /// (search, scroll, count, facet, ...) in parallel and loads segments in parallel. `None` (the
     /// default) derives the count from the number of CPUs, matching the core search runtime — see
     /// [`EdgeConfig::search_thread_count`].
+    /// Unless pools are supplied externally, read-only followers create a separate load pool
+    /// with this thread count for open and live reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_search_threads: Option<usize>,
     /// Pin every thread of this shard's search pool to the given CPU core: bounds the shard's
@@ -78,14 +102,36 @@ impl EdgeConfig {
         crate::edge::builders::EdgeConfigBuilder::new()
     }
 
-    /// Effective payload storage location: on-disk unless explicitly set to `false`.
+    /// Effective payload storage location: on-disk unless explicitly set to `false`
+    /// via `on_disk_payload`, or overridden by `payload_memory`.
     pub fn on_disk_payload(&self) -> bool {
-        self.on_disk_payload.unwrap_or(true)
+        self.payload_memory_placement().is_cold()
+    }
+
+    /// Effective memory placement of the payload storage: [`Self::requested_payload_memory`],
+    /// defaulting to `cold` (on-disk) when neither parameter is set.
+    pub fn payload_memory_placement(&self) -> Memory {
+        self.requested_payload_memory().unwrap_or(Memory::Cold)
+    }
+
+    /// Requested memory placement of the payload storage, resolving `payload_memory` against
+    /// the deprecated `on_disk_payload` flag. `None` if neither is set.
+    #[allow(deprecated)]
+    pub fn requested_payload_memory(&self) -> Option<Memory> {
+        Memory::resolve(
+            self.payload_memory,
+            self.on_disk_payload.map(Memory::from_on_disk),
+        )
     }
 
     /// Effective global HNSW config: [`HnswConfig::default`] unless explicitly set.
     pub fn hnsw_config(&self) -> HnswConfig {
         self.hnsw_config.unwrap_or_default()
+    }
+
+    /// Effective WAL mode: enabled unless explicitly disabled.
+    pub fn wal_enabled(&self) -> bool {
+        self.wal_enabled.unwrap_or(true)
     }
 
     /// Effective optimizers config: [`EdgeOptimizersConfig::default`] unless explicitly set.
@@ -102,20 +148,35 @@ impl EdgeConfig {
     /// empty map: a non-empty map is taken as-is (never merged element-wise) — those define the
     /// stored data, so the load path validates them against existing segments instead of
     /// converging via the optimizers like the tunables do.
+    #[allow(deprecated)]
     pub fn fill_unspecified_from(self, base: &EdgeConfig) -> Self {
         let Self {
             on_disk_payload,
+            payload_memory,
+            id_tracker_memory,
             vectors,
             sparse_vectors,
             hnsw_config,
             quantization_config,
             optimizers,
             wal_options,
+            wal_enabled,
             max_search_threads,
             search_pool_core,
         } = self;
+        // The legacy flag and its replacement describe one setting: take both from whichever
+        // layer specifies either, so a base `payload_memory` never overrides a provided
+        // `on_disk_payload`.
+        let (on_disk_payload, payload_memory) =
+            if on_disk_payload.is_some() || payload_memory.is_some() {
+                (on_disk_payload, payload_memory)
+            } else {
+                (base.on_disk_payload, base.payload_memory)
+            };
         Self {
-            on_disk_payload: on_disk_payload.or(base.on_disk_payload),
+            on_disk_payload,
+            payload_memory,
+            id_tracker_memory: id_tracker_memory.or(base.id_tracker_memory),
             vectors: if vectors.is_empty() {
                 base.vectors.clone()
             } else {
@@ -130,6 +191,7 @@ impl EdgeConfig {
             quantization_config: quantization_config.or_else(|| base.quantization_config.clone()),
             optimizers: optimizers.or_else(|| base.optimizers.clone()),
             wal_options: wal_options.or_else(|| base.wal_options.clone()),
+            wal_enabled: wal_enabled.or(base.wal_enabled),
             max_search_threads: max_search_threads.or(base.max_search_threads),
             search_pool_core: search_pool_core.or(base.search_pool_core),
         }
@@ -151,11 +213,13 @@ impl EdgeConfig {
     }
 
     /// Build from existing segment config. Fills all parameters that can be inferred.
+    #[allow(deprecated)]
     pub fn from_segment_config(segment: &SegmentConfig) -> Self {
         let SegmentConfig {
             vector_data,
             sparse_vector_data,
             payload_storage_type,
+            id_tracker_memory,
         } = segment;
 
         let vectors = vector_data
@@ -173,7 +237,7 @@ impl EdgeConfig {
             })
             .collect();
 
-        let on_disk_payload = payload_storage_type.is_on_disk();
+        let on_disk_payload = payload_storage_type.is_cold();
 
         // Infer global hnsw_config from per-vector HNSW configs when all agree
         let hnsw_configs: Vec<HnswConfig> = vector_data
@@ -193,12 +257,15 @@ impl EdgeConfig {
 
         Self {
             on_disk_payload: Some(on_disk_payload),
+            payload_memory: Some(payload_storage_type.memory()),
+            id_tracker_memory: *id_tracker_memory,
             vectors,
             sparse_vectors,
             hnsw_config,
             quantization_config: None,
             optimizers: None,
             wal_options: None,
+            wal_enabled: None,
             max_search_threads: None,
             search_pool_core: None,
         }
@@ -222,29 +289,7 @@ impl EdgeConfig {
     /// Segment config for creating appendable segments only.
     /// Does not contain any HNSW configuration (plain index only).
     pub fn plain_segment_config(&self) -> SegmentConfig {
-        let payload_storage_type = PayloadStorageType::from_on_disk_payload(self.on_disk_payload());
-        let vector_data = self
-            .vectors
-            .iter()
-            .map(|(name, p)| {
-                (
-                    name.clone(),
-                    p.to_plain_vector_data_config(self.quantization_config.as_ref()),
-                )
-            })
-            .collect();
-
-        let sparse_vector_data = self
-            .sparse_vectors
-            .iter()
-            .map(|(name, p)| (name.clone(), p.to_plain_sparse_vector_data_config()))
-            .collect();
-
-        SegmentConfig {
-            vector_data,
-            sparse_vector_data,
-            payload_storage_type,
-        }
+        self.segment_optimizer_config().plain_segment_config()
     }
 
     /// All vector names (dense and sparse) currently present in this config.
@@ -261,46 +306,38 @@ impl EdgeConfig {
 
     /// Build segment optimizer config from this config (for blocking optimizers).
     /// Use this instead of converting to SegmentConfig first.
-    pub fn segment_optimizer_config(
-        &self,
-    ) -> crate::shard::optimizers::config::SegmentOptimizerConfig {
+    pub fn segment_optimizer_config(&self) -> crate::shard::optimizers::config::SegmentOptimizerConfig {
         use crate::shard::optimizers::config::SegmentOptimizerConfig;
 
-        let SegmentConfig {
-            vector_data: plain_dense_vector_config,
-            sparse_vector_data: plain_sparse_vector_config,
-            payload_storage_type,
-        } = self.plain_segment_config();
-
-        let hnsw_config = self.hnsw_config();
-        let dense_vector = self
+        let dense_vectors = self
             .vectors
             .iter()
-            .map(|(name, p)| {
-                (
-                    name.clone(),
-                    p.to_dense_vector_optimizer_config(
-                        &hnsw_config,
-                        self.quantization_config.as_ref(),
-                    ),
-                )
-            })
+            .map(|(name, p)| (name.clone(), self.dense_vector_optimizer_config(p)))
             .collect();
 
-        let sparse_vector = self
+        let sparse_vectors = self
             .sparse_vectors
             .iter()
             .map(|(name, p)| (name.clone(), p.to_sparse_vector_optimizer_config()))
             .collect();
 
         SegmentOptimizerConfig {
-            payload_storage_type,
-            plain_dense_vector_config,
-            plain_sparse_vector_config,
-            dense_vector,
-            sparse_vector,
+            payload_storage_type: PayloadStorageType::from_memory(self.payload_memory_placement()),
+            id_tracker_memory: self.id_tracker_memory,
+            dense_vectors,
+            sparse_vectors,
             live_vector_names: None,
         }
+    }
+
+    fn dense_vector_optimizer_config(
+        &self,
+        params: &EdgeVectorParams,
+    ) -> DenseVectorOptimizerConfig {
+        params.to_dense_vector_optimizer_config(
+            &self.hnsw_config(),
+            self.quantization_config.as_ref(),
+        )
     }
 
     /// Return vector data config for a named vector (for read-only use, e.g. query).
@@ -311,7 +348,7 @@ impl EdgeConfig {
     ) -> Option<crate::segment::types::VectorDataConfig> {
         self.vectors
             .get(name)
-            .map(|p| p.to_plain_vector_data_config(self.quantization_config.as_ref()))
+            .map(|p| self.dense_vector_optimizer_config(p).plain())
     }
 
     /// Distance of a named vector, mirroring `CollectionParams::get_distance`:
@@ -402,6 +439,7 @@ mod tests {
             )]),
             sparse_vector_data: HashMap::new(),
             payload_storage_type: PayloadStorageType::from_on_disk_payload(true),
+            id_tracker_memory: None,
         }
     }
 
@@ -426,5 +464,108 @@ mod tests {
             assert_eq!(derived.hnsw_config, Some(hnsw));
             assert!(derived.vectors.contains_key("vec"));
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn memory_overrides_legacy_on_disk_flags() {
+        let config = EdgeConfig {
+            on_disk_payload: Some(true),
+            payload_memory: Some(Memory::Cached),
+            id_tracker_memory: Some(Memory::Cold),
+            vectors: HashMap::from([(
+                "vec".to_string(),
+                EdgeVectorParams {
+                    size: 4,
+                    distance: Distance::Dot,
+                    on_disk: Some(true),
+                    memory: Some(Memory::Cached),
+                    multivector_config: None,
+                    datatype: None,
+                    quantization_config: None,
+                    hnsw_config: None,
+                },
+            )]),
+            sparse_vectors: HashMap::from([(
+                "sp".to_string(),
+                EdgeSparseVectorParams {
+                    full_scan_threshold: None,
+                    on_disk: Some(true),
+                    memory: Some(Memory::Cached),
+                    modifier: None,
+                    datatype: None,
+                },
+            )]),
+            hnsw_config: None,
+            quantization_config: None,
+            optimizers: None,
+            wal_options: None,
+            wal_enabled: None,
+            max_search_threads: None,
+            search_pool_core: None,
+        };
+
+        assert_eq!(config.payload_memory_placement(), Memory::Cached);
+        assert!(!config.on_disk_payload());
+
+        let dense = config
+            .vectors
+            .get("vec")
+            .unwrap()
+            .to_dense_vector_optimizer_config(&HnswConfig::default(), None);
+        assert_eq!(dense.memory_placement(), Some(Memory::Cached));
+
+        let sparse = config
+            .sparse_vectors
+            .get("sp")
+            .unwrap()
+            .to_sparse_vector_optimizer_config();
+        assert_eq!(sparse.memory_placement(), Some(Memory::Cached));
+
+        let optimizer = config.segment_optimizer_config();
+        assert_eq!(
+            optimizer.payload_storage_type,
+            PayloadStorageType::from_memory(Memory::Cached)
+        );
+        assert_eq!(optimizer.id_tracker_memory, Some(Memory::Cold));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_on_disk_still_resolves_when_memory_unset() {
+        let config = EdgeConfig {
+            on_disk_payload: Some(false),
+            payload_memory: None,
+            id_tracker_memory: None,
+            vectors: HashMap::from([(
+                "vec".to_string(),
+                EdgeVectorParams {
+                    size: 4,
+                    distance: Distance::Dot,
+                    on_disk: Some(true),
+                    memory: None,
+                    multivector_config: None,
+                    datatype: None,
+                    quantization_config: None,
+                    hnsw_config: None,
+                },
+            )]),
+            sparse_vectors: HashMap::new(),
+            hnsw_config: None,
+            quantization_config: None,
+            optimizers: None,
+            wal_options: None,
+            wal_enabled: None,
+            max_search_threads: None,
+            search_pool_core: None,
+        };
+
+        assert_eq!(config.payload_memory_placement(), Memory::Cached);
+        let dense = config
+            .vectors
+            .get("vec")
+            .unwrap()
+            .to_dense_vector_optimizer_config(&HnswConfig::default(), None);
+        assert_eq!(dense.memory_placement(), Some(Memory::Cold));
     }
 }

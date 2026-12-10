@@ -2,17 +2,21 @@ use std::borrow::Cow;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
-use crate::common::mmap::MmapFlusher;
+use crate::common::mmap::Flusher;
+use crate::common::prefetch::{
+    MAX_UNPREFETCHED_BATCH, MIN_PREFETCH_STORAGE_BYTES, prefetch_slice, prefetch_slice_l2,
+    prefetch_windows,
+};
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{CachedReadFs, OneshotFile, UniversalRead, UniversalReadFs};
-use crate::quantization::encoded_storage::default_for_each_batch;
 use fs_err as fs;
 use fs_err::File;
+use crate::quantization::encoded_storage::default_for_each_batch;
 
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::common::vector_utils::TrySetCapacityExact;
 use crate::segment::vector_storage::VectorOffsetType;
+use crate::segment::vector_storage::query_scorer::is_read_with_prefetch_efficient;
 use crate::segment::vector_storage::volatile_chunked_vectors::VolatileChunkedVectors;
 
 #[derive(Debug)]
@@ -25,12 +29,8 @@ impl QuantizedRamStorage {
     /// Schedule background prefetch of the data file [`Self::from_file`] reads.
     ///
     /// The load reads the whole file, so the prefetch populates it.
-    pub fn preopen<S: UniversalRead>(
-        fs: &impl CachedReadFs<File = S>,
-        path: &Path,
-    ) -> OperationResult<()> {
-        OneshotFile::<S>::preopen(fs, path)?;
-        Ok(())
+    pub fn preopen<S: UniversalRead>(fs: &impl CachedReadFs<File = S>, path: &Path) {
+        OneshotFile::<S>::preopen(fs, path)
     }
 
     /// Load all quantized vectors into RAM through the provided [`UniversalRead`]
@@ -78,6 +78,37 @@ impl QuantizedRamStorage {
     }
 }
 
+impl crate::quantization::EncodedStorageWrite for QuantizedRamStorage {
+    fn upsert_vector(&mut self, id: PointOffsetType, vector: &[u8]) -> std::io::Result<()> {
+        // Skip hardware counter increment because it's a RAM storage.
+        self.vectors
+            .insert(id as usize, vector)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(())
+    }
+
+    fn is_in_ram_or_mmap() -> bool {
+        true
+    }
+
+    fn is_cold(&self) -> bool {
+        false
+    }
+
+    fn vectors_count(&self) -> usize {
+        self.vectors.len()
+    }
+
+    fn flusher(&self) -> Flusher {
+        Box::new(|| Ok(()))
+    }
+
+    fn heap_size_bytes(&self) -> usize {
+        let Self { vectors, path: _ } = self;
+        vectors.heap_size_bytes()
+    }
+}
+
 impl crate::quantization::EncodedStorage for QuantizedRamStorage {
     fn get_vector_data(&self, index: PointOffsetType) -> Cow<'_, [u8]> {
         Cow::Borrowed(self.vectors.get(index as VectorOffsetType))
@@ -92,38 +123,62 @@ impl crate::quantization::EncodedStorage for QuantizedRamStorage {
     fn for_each_batch(
         &self,
         offsets: &[PointOffsetType],
-        callback: impl FnMut(usize, Cow<'_, [u8]>),
-    ) {
-        default_for_each_batch(self, offsets, callback);
-    }
-
-    fn upsert_vector(
-        &mut self,
-        id: PointOffsetType,
-        vector: &[u8],
-        _hw_counter: &HardwareCounterCell,
+        mut callback: impl FnMut(usize, Cow<'_, [u8]>),
     ) -> std::io::Result<()> {
-        // Skip hardware counter increment because it's a RAM storage.
-        self.vectors
-            .insert(id as usize, vector)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        // Tiny batches gain nothing from hints, cache-resident storages have
+        // nothing to fetch, and dense-ascending batches stream — in all three
+        // the hardware prefetcher already covers the access and software
+        // prefetch is pure overhead.
+        let storage_bytes = self.vectors.len() * self.vectors.vector_size_bytes();
+        if offsets.len() <= MAX_UNPREFETCHED_BATCH
+            || storage_bytes < MIN_PREFETCH_STORAGE_BYTES
+            || is_read_with_prefetch_efficient(offsets)
+        {
+            return default_for_each_batch(self, offsets, callback);
+        }
+
+        // Heap-resident vectors have the same random-access DRAM latency as
+        // the mmap-backed storage; prefetch up to `far` vectors ahead of the
+        // scorer to hide it. Warm-up fills the initial windows: the first
+        // `near` vectors go straight to L1, the rest of the far window to L2.
+        let (near, far) = prefetch_windows(self.vectors.vector_size_bytes());
+        for &offset in offsets.iter().take(far).skip(near) {
+            prefetch_slice_l2(self.vectors.get(offset as VectorOffsetType));
+        }
+        for &offset in offsets.iter().take(near) {
+            prefetch_slice(self.vectors.get(offset as VectorOffsetType));
+        }
+
+        for (index, &offset) in offsets.iter().enumerate() {
+            if far > 0
+                && let Some(&upcoming) = offsets.get(index + far)
+            {
+                prefetch_slice_l2(self.vectors.get(upcoming as VectorOffsetType));
+            }
+            if let Some(&upcoming) = offsets.get(index + near) {
+                prefetch_slice(self.vectors.get(upcoming as VectorOffsetType));
+            }
+            callback(
+                index,
+                Cow::Borrowed(self.vectors.get(offset as VectorOffsetType)),
+            );
+        }
         Ok(())
     }
 
-    fn is_in_ram_or_mmap() -> bool {
-        true
-    }
-
-    fn is_on_disk(&self) -> bool {
-        false
-    }
-
-    fn vectors_count(&self) -> usize {
-        self.vectors.len()
-    }
-
-    fn flusher(&self) -> MmapFlusher {
-        Box::new(|| Ok(()))
+    fn for_each_run(
+        &self,
+        offsets: &[PointOffsetType],
+        mut callback: impl FnMut(usize, usize, Cow<'_, [u8]>),
+    ) -> std::io::Result<()> {
+        for run in crate::quantization::encoded_storage::consecutive_runs(offsets) {
+            let bytes = self
+                .vectors
+                .get_many(run.start as VectorOffsetType, run.len)
+                .ok_or_else(|| run.unreadable())?;
+            callback(run.first, run.len, bytes);
+        }
+        Ok(())
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -132,11 +187,6 @@ impl crate::quantization::EncodedStorage for QuantizedRamStorage {
 
     fn immutable_files(&self) -> Vec<PathBuf> {
         vec![self.path.clone()]
-    }
-
-    fn heap_size_bytes(&self) -> usize {
-        let Self { vectors, path: _ } = self;
-        vectors.heap_size_bytes()
     }
 }
 
@@ -226,7 +276,7 @@ mod tests {
 
     #[test]
     fn loads_complete_vectors() {
-        use crate::quantization::EncodedStorage;
+        use crate::quantization::{EncodedStorage, EncodedStorageWrite};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quantized.bin");
@@ -237,5 +287,53 @@ mod tests {
         assert_eq!(storage.vectors_count(), 2);
         assert_eq!(storage.get_vector_data(0).as_ref(), [1, 2]);
         assert_eq!(storage.get_vector_data(1).as_ref(), [3, 4]);
+    }
+
+    /// `for_each_run` must serve every offset exactly once with bytes
+    /// identical to per-point `get_vector_data` — including a run that
+    /// straddles the internal chunk boundary.  This storage walks `offsets`
+    /// front to back, so its runs also arrive in order.
+    #[test]
+    fn runs_match_per_point_reads_across_chunk_boundary() {
+        use crate::quantization::EncodedStorage;
+
+        use crate::segment::vector_storage::common::CHUNK_SIZE;
+
+        const VECTOR_SIZE: usize = 68;
+        // Enough vectors to cross the first chunk boundary.
+        let count = CHUNK_SIZE / VECTOR_SIZE + 100;
+
+        let mut vectors = VolatileChunkedVectors::<u8>::new(VECTOR_SIZE);
+        for i in 0..count {
+            let vector: Vec<u8> = (0..VECTOR_SIZE).map(|b| (i * 31 + b) as u8).collect();
+            vectors.push(&vector).unwrap();
+        }
+        let storage = QuantizedRamStorage {
+            vectors,
+            path: PathBuf::new(),
+        };
+
+        let ascending: Vec<PointOffsetType> = (0..count as PointOffsetType).collect();
+        let scattered: Vec<PointOffsetType> = (0..count as PointOffsetType).step_by(7).collect();
+
+        for ids in [&ascending, &scattered] {
+            let mut visited = 0;
+            storage
+                .for_each_run(ids, |first, run_len, bytes| {
+                    assert_eq!(first, visited, "runs must cover `ids` in order");
+                    assert_eq!(bytes.len(), run_len * VECTOR_SIZE);
+                    for (i, vector) in bytes.as_chunks::<VECTOR_SIZE>().0.iter().enumerate() {
+                        assert_eq!(
+                            vector.as_slice(),
+                            storage.get_vector_data(ids[first + i]).as_ref(),
+                            "run bytes diverge at offset {}",
+                            ids[first + i],
+                        );
+                    }
+                    visited += run_len;
+                })
+                .unwrap();
+            assert_eq!(visited, ids.len());
+        }
     }
 }

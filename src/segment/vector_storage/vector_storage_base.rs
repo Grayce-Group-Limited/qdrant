@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 
 use crate::blobstore::Blob;
 use crate::common::bitvec::BitSlice;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::generic_consts::{AccessPattern, Random};
 use crate::common::types::{PointOffsetType, ScoreType};
 #[cfg(target_os = "linux")]
@@ -19,6 +18,7 @@ use crate::sparse::common::sparse_vector::SparseVector;
 use super::dense::dense_vector_storage::DenseVectorStorageImpl;
 use super::dense::empty_dense_vector_storage::EmptyDenseVectorStorage;
 use super::dense::volatile_dense_vector_storage::VolatileDenseVectorStorage;
+use super::graph_vectors::GraphVectors;
 use super::multi_dense::appendable_mmap_multi_dense_vector_storage::AppendableMmapMultiDenseVectorStorage;
 use super::multi_dense::volatile_multi_dense_vector_storage::VolatileMultiDenseVectorStorage;
 use super::raw_scorer::NotDeletedChecker;
@@ -36,8 +36,11 @@ use crate::segment::data_types::vectors::{
     DenseVector, MultiDenseVectorInternal, TypedMultiDenseVector, TypedMultiDenseVectorRef,
     VectorElementType, VectorElementTypeByte, VectorElementTypeHalf, VectorInternal, VectorRef,
 };
+use crate::segment::index::hnsw_index::{HnswGraph, HnswLinksStorage};
 use crate::segment::types::{Distance, IoBackend, MultiVectorConfig, VectorStorageDatatype};
 use crate::segment::vector_storage::dense::appendable_dense_vector_storage::AppendableMmapDenseVectorStorage;
+use crate::segment::vector_storage::dense::graph_inline_dense_vector_storage::GraphInlineDenseVectorStorage;
+use crate::segment::vector_storage::quantized::quantized_storage::QuantizedStorage;
 
 /// In case of simple vector storage, vector offset is the same as [`PointOffsetType`].
 /// But in case of multivectors, it requires an additional lookup.
@@ -73,7 +76,9 @@ pub trait VectorStorageRead {
 
     fn datatype(&self) -> VectorStorageDatatype;
 
-    fn is_on_disk(&self) -> bool;
+    /// Whether the data was opened cold: left on disk and paged in on demand, so
+    /// reads may hit the disk. False for heap data and for mmaps populated on open.
+    fn is_cold(&self) -> bool;
 
     /// Backend this storage reads through, `None` when it can only be opened on one. Surfaced
     /// as `vector_data[name].io_backend` in [`SegmentInfo`](crate::types::SegmentInfo).
@@ -114,10 +119,11 @@ pub trait VectorStorageRead {
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         for (user_data, key) in keys {
             callback(user_data, key, self.get_vector::<P>(key));
         }
+        Ok(())
     }
 
     /// Get the vector by the given key if it exists
@@ -236,12 +242,7 @@ where
 /// El - type of vector element, expected numerical type
 /// Storage operates with internal IDs (`PointOffsetType`), which always starts with zero and have no skips
 pub trait VectorStorage: VectorStorageRead {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()>;
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()>;
 
     fn flusher(&self) -> Flusher;
 
@@ -413,7 +414,11 @@ pub trait MultiVectorStorageRead<T: PrimitiveVectorElement>: VectorStorageRead {
         key: PointOffsetType,
     ) -> Option<CowMultiVector<'_, T>>;
 
-    fn for_each_in_batch_multi<F>(&self, keys: &[PointOffsetType], callback: F)
+    fn for_each_in_batch_multi<F>(
+        &self,
+        keys: &[PointOffsetType],
+        callback: F,
+    ) -> OperationResult<()>
     where
         F: FnMut(usize, TypedMultiDenseVectorRef<'_, T>);
 
@@ -555,6 +560,17 @@ pub trait TurboScoring: DenseTQVectorStorageRead {
 
     fn score_query_bytes(&self, query: &EncodedQueryTQ, bytes: &[u8]) -> ScoreType;
 
+    /// Batch counterpart of [`Self::score_query_bytes`]: `scores[i]` ← score
+    /// of `query` against point `ids[i]`.  Storages backed by contiguous
+    /// encoded bytes score whole runs of consecutive ids with one batched
+    /// quantizer call (see `turbo::shared::score_query_batch`).
+    fn score_query_batch(
+        &self,
+        query: &EncodedQueryTQ,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()>;
+
     fn score_internal_encoded(
         &self,
         point_a: PointOffsetType,
@@ -572,21 +588,11 @@ pub trait TurboMultiScoring: MultiTQVectorStorageRead {
     /// Preprocess and precompute each inner query vector of a multi-query once.
     fn preprocess_query(&self, query: &MultiDenseVectorInternal) -> Vec<EncodedQueryTQ>;
 
-    /// Asymmetric MaxSim score of a precomputed multi-query against stored point
-    /// `key`.
-    fn score_point_max_similarity(
-        &self,
-        query: &[EncodedQueryTQ],
-        key: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
-    ) -> ScoreType;
-
     /// Symmetric MaxSim score between two stored points.
     fn score_internal_max_similarity(
         &self,
         point_a: PointOffsetType,
         point_b: PointOffsetType,
-        hw_counter: &HardwareCounterCell,
     ) -> ScoreType;
 
     /// Score a precomputed multi-query directly against a point's concatenated
@@ -615,6 +621,14 @@ pub enum VectorStorageEnum {
     DenseMemmapByte(Box<DenseVectorStorageImpl<VectorElementTypeByte>>),
     DenseMemmapHalf(Box<DenseVectorStorageImpl<VectorElementTypeHalf>>),
 
+    DenseGraphInline(Box<GraphInlineDenseVectorStorage<VectorElementType, HnswLinksStorage>>),
+    DenseGraphInlineByte(
+        Box<GraphInlineDenseVectorStorage<VectorElementTypeByte, HnswLinksStorage>>,
+    ),
+    DenseGraphInlineHalf(
+        Box<GraphInlineDenseVectorStorage<VectorElementTypeHalf, HnswLinksStorage>>,
+    ),
+
     #[cfg(target_os = "linux")]
     DenseUring(Box<DenseVectorStorageImpl<VectorElementType, IoUringFile>>),
     #[cfg(target_os = "linux")]
@@ -625,9 +639,10 @@ pub enum VectorStorageEnum {
     DenseAppendableMemmap(Box<AppendableMmapDenseVectorStorage<VectorElementType>>),
     DenseAppendableMemmapByte(Box<AppendableMmapDenseVectorStorage<VectorElementTypeByte>>),
     DenseAppendableMemmapHalf(Box<AppendableMmapDenseVectorStorage<VectorElementTypeHalf>>),
-    DenseTurboMemmap(Box<TurboVectorStorageImpl<MmapFile>>),
+    DenseTurboMemmap(Box<TurboVectorStorageImpl<QuantizedStorage<MmapFile>>>),
+    DenseTurboGraphInline(Box<TurboVectorStorageImpl<GraphVectors<u8, HnswLinksStorage>>>),
     #[cfg(target_os = "linux")]
-    DenseTurboUring(Box<TurboVectorStorageImpl<IoUringFile>>),
+    DenseTurboUring(Box<TurboVectorStorageImpl<QuantizedStorage<IoUringFile>>>),
     DenseTurboAppendableMemmap(Box<AppendableMmapTurboVectorStorage>),
     SparseVolatile(VolatileSparseVectorStorage),
     SparseMmap(MmapSparseVectorStorage),
@@ -649,6 +664,49 @@ pub enum VectorStorageEnum {
 }
 
 impl VectorStorageEnum {
+    pub fn hnsw_graph(&self) -> Option<&HnswGraph<HnswLinksStorage>> {
+        match self {
+            VectorStorageEnum::DenseVolatile(_) => None,
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileByte(_) => None,
+            #[cfg(test)]
+            VectorStorageEnum::DenseVolatileHalf(_) => None,
+            VectorStorageEnum::DenseMemmap(_) => None,
+            VectorStorageEnum::DenseMemmapByte(_) => None,
+            VectorStorageEnum::DenseMemmapHalf(_) => None,
+            VectorStorageEnum::DenseGraphInline(v) => Some(v.hnsw_graph()),
+            VectorStorageEnum::DenseGraphInlineByte(v) => Some(v.hnsw_graph()),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => Some(v.hnsw_graph()),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUring(_) => None,
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringByte(_) => None,
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseUringHalf(_) => None,
+            VectorStorageEnum::DenseAppendableMemmap(_) => None,
+            VectorStorageEnum::DenseAppendableMemmapByte(_) => None,
+            VectorStorageEnum::DenseAppendableMemmapHalf(_) => None,
+            VectorStorageEnum::DenseTurboMemmap(_) => None,
+            VectorStorageEnum::DenseTurboGraphInline(v) => Some(v.hnsw_graph()),
+            #[cfg(target_os = "linux")]
+            VectorStorageEnum::DenseTurboUring(_) => None,
+            VectorStorageEnum::DenseTurboAppendableMemmap(_) => None,
+            VectorStorageEnum::SparseVolatile(_) => None,
+            VectorStorageEnum::SparseMmap(_) => None,
+            VectorStorageEnum::MultiDenseVolatile(_) => None,
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileByte(_) => None,
+            #[cfg(test)]
+            VectorStorageEnum::MultiDenseVolatileHalf(_) => None,
+            VectorStorageEnum::MultiDenseAppendableMemmap(_) => None,
+            VectorStorageEnum::MultiDenseAppendableMemmapByte(_) => None,
+            VectorStorageEnum::MultiDenseAppendableMemmapHalf(_) => None,
+            VectorStorageEnum::MultiDenseTurbo(_) => None,
+            VectorStorageEnum::EmptyDense(_) => None,
+            VectorStorageEnum::EmptySparse(_) => None,
+        }
+    }
+
     pub fn try_multi_vector_config(&self) -> Option<&MultiVectorConfig> {
         match self {
             VectorStorageEnum::DenseVolatile(_) => None,
@@ -659,6 +717,9 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(_) => None,
             VectorStorageEnum::DenseMemmapByte(_) => None,
             VectorStorageEnum::DenseMemmapHalf(_) => None,
+            VectorStorageEnum::DenseGraphInline(_) => None,
+            VectorStorageEnum::DenseGraphInlineByte(_) => None,
+            VectorStorageEnum::DenseGraphInlineHalf(_) => None,
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(_) => None,
@@ -671,6 +732,7 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(_) => None,
             VectorStorageEnum::DenseAppendableMemmapHalf(_) => None,
             VectorStorageEnum::DenseTurboMemmap(_) => None,
+            VectorStorageEnum::DenseTurboGraphInline(_) => None,
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(_) => None,
             VectorStorageEnum::DenseTurboAppendableMemmap(_) => None,
@@ -708,6 +770,15 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseMemmapHalf(v) => {
                 VectorInternal::from(vec![1.0; v.vector_dim()])
             }
+            VectorStorageEnum::DenseGraphInline(v) => {
+                VectorInternal::from(vec![1.0; v.vector_dim()])
+            }
+            VectorStorageEnum::DenseGraphInlineByte(v) => {
+                VectorInternal::from(vec![1.0; v.vector_dim()])
+            }
+            VectorStorageEnum::DenseGraphInlineHalf(v) => {
+                VectorInternal::from(vec![1.0; v.vector_dim()])
+            }
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => VectorInternal::from(vec![1.0; v.vector_dim()]),
@@ -726,6 +797,9 @@ impl VectorStorageEnum {
                 VectorInternal::from(vec![1.0; v.vector_dim()])
             }
             VectorStorageEnum::DenseTurboMemmap(v) => {
+                VectorInternal::from(vec![1.0; v.vector_dim()])
+            }
+            VectorStorageEnum::DenseTurboGraphInline(v) => {
                 VectorInternal::from(vec![1.0; v.vector_dim()])
             }
             #[cfg(target_os = "linux")]
@@ -760,7 +834,9 @@ impl VectorStorageEnum {
             VectorStorageEnum::MultiDenseTurbo(v) => {
                 VectorInternal::from(MultiDenseVectorInternal::placeholder(v.vector_dim()))
             }
-            VectorStorageEnum::EmptyDense(v) => VectorInternal::from(vec![1.0; v.vector_dim()]),
+            VectorStorageEnum::EmptyDense(v) => {
+                VectorInternal::from(vec![1.0; DenseVectorStorageRead::vector_dim(v)])
+            }
             VectorStorageEnum::EmptySparse(_) => VectorInternal::from(SparseVector::default()),
         }
     }
@@ -775,6 +851,9 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(vs) => vs.populate(),
             VectorStorageEnum::DenseMemmapByte(vs) => vs.populate(),
             VectorStorageEnum::DenseMemmapHalf(vs) => vs.populate(),
+            VectorStorageEnum::DenseGraphInline(vs) => vs.populate(),
+            VectorStorageEnum::DenseGraphInlineByte(vs) => vs.populate(),
+            VectorStorageEnum::DenseGraphInlineHalf(vs) => vs.populate(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(vs) => vs.populate(),
@@ -787,6 +866,7 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(vs) => vs.populate()?,
             VectorStorageEnum::DenseAppendableMemmapHalf(vs) => vs.populate()?,
             VectorStorageEnum::DenseTurboMemmap(vs) => vs.populate()?,
+            VectorStorageEnum::DenseTurboGraphInline(vs) => vs.populate()?,
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(vs) => vs.populate()?,
             VectorStorageEnum::DenseTurboAppendableMemmap(vs) => vs.populate()?,
@@ -817,6 +897,9 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(vs) => vs.clear_cache()?,
             VectorStorageEnum::DenseMemmapByte(vs) => vs.clear_cache()?,
             VectorStorageEnum::DenseMemmapHalf(vs) => vs.clear_cache()?,
+            VectorStorageEnum::DenseGraphInline(vs) => vs.clear_cache()?,
+            VectorStorageEnum::DenseGraphInlineByte(vs) => vs.clear_cache()?,
+            VectorStorageEnum::DenseGraphInlineHalf(vs) => vs.clear_cache()?,
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(vs) => vs.clear_cache()?,
@@ -829,6 +912,7 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(vs) => vs.clear_cache()?,
             VectorStorageEnum::DenseAppendableMemmapHalf(vs) => vs.clear_cache()?,
             VectorStorageEnum::DenseTurboMemmap(vs) => vs.clear_cache()?,
+            VectorStorageEnum::DenseTurboGraphInline(vs) => vs.clear_cache()?,
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(vs) => vs.clear_cache()?,
             VectorStorageEnum::DenseTurboAppendableMemmap(vs) => vs.clear_cache()?,
@@ -860,6 +944,9 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => return v.get_dense_vector_layout(),
             VectorStorageEnum::DenseMemmapByte(v) => return v.get_dense_vector_layout(),
             VectorStorageEnum::DenseMemmapHalf(v) => return v.get_dense_vector_layout(),
+            VectorStorageEnum::DenseGraphInline(v) => return v.get_dense_vector_layout(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => return v.get_dense_vector_layout(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => return v.get_dense_vector_layout(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => return v.get_dense_vector_layout(),
@@ -872,6 +959,7 @@ impl VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => return v.get_dense_vector_layout(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => return v.get_dense_vector_layout(),
             VectorStorageEnum::DenseTurboMemmap(v) => return v.get_dense_tq_vector_layout(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => return v.get_dense_tq_vector_layout(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => return v.get_dense_tq_vector_layout(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
@@ -909,81 +997,62 @@ impl VectorStorageEnum {
         &mut self,
         key: PointOffsetType,
         bytes: &[u8],
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         match self {
-            VectorStorageEnum::DenseVolatile(v) => insert_dense_bytes(v, key, bytes, hw_counter),
+            VectorStorageEnum::DenseVolatile(v) => insert_dense_bytes(v, key, bytes),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileByte(v) => {
-                insert_dense_bytes(v, key, bytes, hw_counter)
-            }
+            VectorStorageEnum::DenseVolatileByte(v) => insert_dense_bytes(v, key, bytes),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileHalf(v) => {
-                insert_dense_bytes(v, key, bytes, hw_counter)
+            VectorStorageEnum::DenseVolatileHalf(v) => insert_dense_bytes(v, key, bytes),
+            VectorStorageEnum::DenseMemmap(v) => insert_dense_bytes(v.as_mut(), key, bytes),
+            VectorStorageEnum::DenseMemmapByte(v) => insert_dense_bytes(v.as_mut(), key, bytes),
+            VectorStorageEnum::DenseMemmapHalf(v) => insert_dense_bytes(v.as_mut(), key, bytes),
+            VectorStorageEnum::DenseGraphInline(v) => insert_dense_bytes(v.as_mut(), key, bytes),
+            VectorStorageEnum::DenseGraphInlineByte(v) => {
+                insert_dense_bytes(v.as_mut(), key, bytes)
             }
-            VectorStorageEnum::DenseMemmap(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
-            }
-            VectorStorageEnum::DenseMemmapByte(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
-            }
-            VectorStorageEnum::DenseMemmapHalf(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
+            VectorStorageEnum::DenseGraphInlineHalf(v) => {
+                insert_dense_bytes(v.as_mut(), key, bytes)
             }
 
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUring(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
-            }
+            VectorStorageEnum::DenseUring(v) => insert_dense_bytes(v.as_mut(), key, bytes),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringByte(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
-            }
+            VectorStorageEnum::DenseUringByte(v) => insert_dense_bytes(v.as_mut(), key, bytes),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringHalf(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
-            }
+            VectorStorageEnum::DenseUringHalf(v) => insert_dense_bytes(v.as_mut(), key, bytes),
 
             VectorStorageEnum::DenseAppendableMemmap(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_dense_bytes(v.as_mut(), key, bytes)
             }
             VectorStorageEnum::DenseAppendableMemmapByte(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_dense_bytes(v.as_mut(), key, bytes)
             }
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => {
-                insert_dense_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_dense_bytes(v.as_mut(), key, bytes)
             }
-            VectorStorageEnum::DenseTurboMemmap(v) => v.insert_tq_bytes(key, bytes, hw_counter),
+            VectorStorageEnum::DenseTurboMemmap(v) => v.insert_tq_bytes(key, bytes),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.insert_tq_bytes(key, bytes),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseTurboUring(v) => v.insert_tq_bytes(key, bytes, hw_counter),
-            VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
-                v.insert_tq_bytes(key, bytes, hw_counter)
-            }
-            VectorStorageEnum::SparseVolatile(v) => insert_sparse_bytes(v, key, bytes, hw_counter),
-            VectorStorageEnum::SparseMmap(v) => insert_sparse_bytes(v, key, bytes, hw_counter),
-            VectorStorageEnum::MultiDenseVolatile(v) => {
-                insert_multi_bytes(v, key, bytes, hw_counter)
-            }
+            VectorStorageEnum::DenseTurboUring(v) => v.insert_tq_bytes(key, bytes),
+            VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.insert_tq_bytes(key, bytes),
+            VectorStorageEnum::SparseVolatile(v) => insert_sparse_bytes(v, key, bytes),
+            VectorStorageEnum::SparseMmap(v) => insert_sparse_bytes(v, key, bytes),
+            VectorStorageEnum::MultiDenseVolatile(v) => insert_multi_bytes(v, key, bytes),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileByte(v) => {
-                insert_multi_bytes(v, key, bytes, hw_counter)
-            }
+            VectorStorageEnum::MultiDenseVolatileByte(v) => insert_multi_bytes(v, key, bytes),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileHalf(v) => {
-                insert_multi_bytes(v, key, bytes, hw_counter)
-            }
+            VectorStorageEnum::MultiDenseVolatileHalf(v) => insert_multi_bytes(v, key, bytes),
             VectorStorageEnum::MultiDenseAppendableMemmap(v) => {
-                insert_multi_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_multi_bytes(v.as_mut(), key, bytes)
             }
             VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => {
-                insert_multi_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_multi_bytes(v.as_mut(), key, bytes)
             }
             VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => {
-                insert_multi_bytes(v.as_mut(), key, bytes, hw_counter)
+                insert_multi_bytes(v.as_mut(), key, bytes)
             }
-            VectorStorageEnum::MultiDenseTurbo(v) => {
-                v.insert_multi_tq_bytes(key, bytes, hw_counter)
-            }
+            VectorStorageEnum::MultiDenseTurbo(v) => v.insert_multi_tq_bytes(key, bytes),
             VectorStorageEnum::EmptyDense(_) | VectorStorageEnum::EmptySparse(_) => Err(
                 OperationError::service_error("Cannot insert into empty vector storage"),
             ),
@@ -999,7 +1068,6 @@ fn insert_dense_bytes<T: PrimitiveVectorElement, S: DenseVectorStorageRead<T> + 
     storage: &mut S,
     key: PointOffsetType,
     bytes: &[u8],
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<()> {
     let expected_size = storage.vector_dim() * size_of::<T>();
     if bytes.len() != expected_size {
@@ -1020,7 +1088,7 @@ fn insert_dense_bytes<T: PrimitiveVectorElement, S: DenseVectorStorageRead<T> + 
         Err(_) => Cow::Owned(bytemuck::allocation::pod_collect_to_vec(bytes)),
     };
     let vector = T::slice_to_float_cow(elements);
-    storage.insert_vector(key, VectorRef::from(vector.as_ref()), hw_counter)
+    storage.insert_vector(key, VectorRef::from(vector.as_ref()))
 }
 
 /// Insert a multi-dense vector from its storage-native bytes (flattened inner
@@ -1029,7 +1097,6 @@ fn insert_multi_bytes<T: PrimitiveVectorElement, S: MultiVectorStorageRead<T> + 
     storage: &mut S,
     key: PointOffsetType,
     bytes: &[u8],
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<()> {
     let inner_size = storage.vector_dim() * size_of::<T>();
     if bytes.is_empty() || !bytes.len().is_multiple_of(inner_size) {
@@ -1050,7 +1117,7 @@ fn insert_multi_bytes<T: PrimitiveVectorElement, S: MultiVectorStorageRead<T> + 
             dim,
         ))),
     };
-    storage.insert_vector(key, VectorRef::MultiDense(multi.as_vec_ref()), hw_counter)
+    storage.insert_vector(key, VectorRef::MultiDense(multi.as_vec_ref()))
 }
 
 /// Insert a sparse vector from its storage-native bytes (the lossless
@@ -1060,10 +1127,9 @@ fn insert_sparse_bytes<S: VectorStorage>(
     storage: &mut S,
     key: PointOffsetType,
     bytes: &[u8],
-    hw_counter: &HardwareCounterCell,
 ) -> OperationResult<()> {
     let sparse = StoredSparseVector::decode_untrusted_bytes(bytes)?;
-    storage.insert_vector(key, VectorRef::from(&sparse), hw_counter)
+    storage.insert_vector(key, VectorRef::from(&sparse))
 }
 
 impl VectorStorageRead for VectorStorageEnum {
@@ -1080,6 +1146,10 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmapByte(_) => Some(IoBackend::Mmap),
             VectorStorageEnum::DenseMemmapHalf(_) => Some(IoBackend::Mmap),
 
+            VectorStorageEnum::DenseGraphInline(v) => v.io_backend(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.io_backend(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.io_backend(),
+
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(_) => Some(IoBackend::IoUring),
             #[cfg(target_os = "linux")]
@@ -1091,6 +1161,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(_) => None,
             VectorStorageEnum::DenseAppendableMemmapHalf(_) => None,
             VectorStorageEnum::DenseTurboMemmap(_) => Some(IoBackend::Mmap),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.io_backend(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(_) => Some(IoBackend::IoUring),
             VectorStorageEnum::DenseTurboAppendableMemmap(_) => None,
@@ -1124,6 +1195,13 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => Ok(v.with_dense_bytes_opt::<P, R>(key, f)),
             VectorStorageEnum::DenseMemmapByte(v) => Ok(v.with_dense_bytes_opt::<P, R>(key, f)),
             VectorStorageEnum::DenseMemmapHalf(v) => Ok(v.with_dense_bytes_opt::<P, R>(key, f)),
+            VectorStorageEnum::DenseGraphInline(v) => Ok(v.with_dense_bytes_opt::<P, R>(key, f)),
+            VectorStorageEnum::DenseGraphInlineByte(v) => {
+                Ok(v.with_dense_bytes_opt::<P, R>(key, f))
+            }
+            VectorStorageEnum::DenseGraphInlineHalf(v) => {
+                Ok(v.with_dense_bytes_opt::<P, R>(key, f))
+            }
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => Ok(v.with_dense_bytes_opt::<P, R>(key, f)),
@@ -1142,6 +1220,9 @@ impl VectorStorageRead for VectorStorageEnum {
                 Ok(v.with_dense_bytes_opt::<P, R>(key, f))
             }
             VectorStorageEnum::DenseTurboMemmap(v) => Ok(v.with_dense_tq_bytes_opt::<P, R>(key, f)),
+            VectorStorageEnum::DenseTurboGraphInline(v) => {
+                Ok(v.with_dense_tq_bytes_opt::<P, R>(key, f))
+            }
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => Ok(v.with_dense_tq_bytes_opt::<P, R>(key, f)),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
@@ -1186,10 +1267,14 @@ impl VectorStorageRead for VectorStorageEnum {
             | VectorStorageEnum::DenseMemmap(_)
             | VectorStorageEnum::DenseMemmapByte(_)
             | VectorStorageEnum::DenseMemmapHalf(_)
+            | VectorStorageEnum::DenseGraphInline(_)
+            | VectorStorageEnum::DenseGraphInlineByte(_)
+            | VectorStorageEnum::DenseGraphInlineHalf(_)
             | VectorStorageEnum::DenseAppendableMemmap(_)
             | VectorStorageEnum::DenseAppendableMemmapByte(_)
             | VectorStorageEnum::DenseAppendableMemmapHalf(_)
             | VectorStorageEnum::DenseTurboMemmap(_)
+            | VectorStorageEnum::DenseTurboGraphInline(_)
             | VectorStorageEnum::DenseTurboAppendableMemmap(_)
             | VectorStorageEnum::MultiDenseVolatile(_)
             | VectorStorageEnum::MultiDenseAppendableMemmap(_)
@@ -1231,6 +1316,13 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.read_vector_bytes::<P, U>(keys, callback),
             VectorStorageEnum::DenseMemmapByte(v) => v.read_vector_bytes::<P, U>(keys, callback),
             VectorStorageEnum::DenseMemmapHalf(v) => v.read_vector_bytes::<P, U>(keys, callback),
+            VectorStorageEnum::DenseGraphInline(v) => v.read_vector_bytes::<P, U>(keys, callback),
+            VectorStorageEnum::DenseGraphInlineByte(v) => {
+                v.read_vector_bytes::<P, U>(keys, callback)
+            }
+            VectorStorageEnum::DenseGraphInlineHalf(v) => {
+                v.read_vector_bytes::<P, U>(keys, callback)
+            }
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.read_vector_bytes::<P, U>(keys, callback),
@@ -1249,6 +1341,9 @@ impl VectorStorageRead for VectorStorageEnum {
                 v.read_vector_bytes::<P, U>(keys, callback)
             }
             VectorStorageEnum::DenseTurboMemmap(v) => v.read_vector_bytes::<P, U>(keys, callback),
+            VectorStorageEnum::DenseTurboGraphInline(v) => {
+                v.read_vector_bytes::<P, U>(keys, callback)
+            }
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.read_vector_bytes::<P, U>(keys, callback),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
@@ -1290,6 +1385,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.size_of_available_vectors_in_bytes(),
             VectorStorageEnum::DenseMemmapByte(v) => v.size_of_available_vectors_in_bytes(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.size_of_available_vectors_in_bytes(),
+            VectorStorageEnum::DenseGraphInline(v) => v.size_of_available_vectors_in_bytes(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.size_of_available_vectors_in_bytes(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.size_of_available_vectors_in_bytes(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.size_of_available_vectors_in_bytes(),
@@ -1306,6 +1404,7 @@ impl VectorStorageRead for VectorStorageEnum {
                 v.size_of_available_vectors_in_bytes()
             }
             VectorStorageEnum::DenseTurboMemmap(v) => v.size_of_available_vectors_in_bytes(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.size_of_available_vectors_in_bytes(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.size_of_available_vectors_in_bytes(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
@@ -1347,6 +1446,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.distance(),
             VectorStorageEnum::DenseMemmapByte(v) => v.distance(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.distance(),
+            VectorStorageEnum::DenseGraphInline(v) => v.distance(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.distance(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.distance(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.distance(),
@@ -1359,6 +1461,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.distance(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.distance(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.distance(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.distance(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.distance(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.distance(),
@@ -1388,6 +1491,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.datatype(),
             VectorStorageEnum::DenseMemmapByte(v) => v.datatype(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.datatype(),
+            VectorStorageEnum::DenseGraphInline(v) => v.datatype(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.datatype(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.datatype(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.datatype(),
@@ -1400,6 +1506,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.datatype(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.datatype(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.datatype(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.datatype(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.datatype(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.datatype(),
@@ -1419,46 +1526,48 @@ impl VectorStorageRead for VectorStorageEnum {
         }
     }
 
-    /// If false - data is stored in RAM (and persisted on disk)
-    /// If true - data is stored on disk, and is not forced to be in RAM
-    fn is_on_disk(&self) -> bool {
+    fn is_cold(&self) -> bool {
         match self {
-            VectorStorageEnum::DenseVolatile(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseVolatile(v) => v.is_cold(),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileByte(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseVolatileByte(v) => v.is_cold(),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileHalf(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseMemmap(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseMemmapByte(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseMemmapHalf(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseVolatileHalf(v) => v.is_cold(),
+            VectorStorageEnum::DenseMemmap(v) => v.is_cold(),
+            VectorStorageEnum::DenseMemmapByte(v) => v.is_cold(),
+            VectorStorageEnum::DenseMemmapHalf(v) => v.is_cold(),
+            VectorStorageEnum::DenseGraphInline(v) => v.is_cold(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.is_cold(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.is_cold(),
 
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUring(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseUring(v) => v.is_cold(),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringByte(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseUringByte(v) => v.is_cold(),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringHalf(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseUringHalf(v) => v.is_cold(),
 
-            VectorStorageEnum::DenseAppendableMemmap(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseAppendableMemmapByte(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseTurboMemmap(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseAppendableMemmap(v) => v.is_cold(),
+            VectorStorageEnum::DenseAppendableMemmapByte(v) => v.is_cold(),
+            VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.is_cold(),
+            VectorStorageEnum::DenseTurboMemmap(v) => v.is_cold(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.is_cold(),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseTurboUring(v) => v.is_on_disk(),
-            VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.is_on_disk(),
-            VectorStorageEnum::SparseVolatile(v) => v.is_on_disk(),
-            VectorStorageEnum::SparseMmap(v) => v.is_on_disk(),
-            VectorStorageEnum::MultiDenseVolatile(v) => v.is_on_disk(),
+            VectorStorageEnum::DenseTurboUring(v) => v.is_cold(),
+            VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.is_cold(),
+            VectorStorageEnum::SparseVolatile(v) => v.is_cold(),
+            VectorStorageEnum::SparseMmap(v) => v.is_cold(),
+            VectorStorageEnum::MultiDenseVolatile(v) => v.is_cold(),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileByte(v) => v.is_on_disk(),
+            VectorStorageEnum::MultiDenseVolatileByte(v) => v.is_cold(),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileHalf(v) => v.is_on_disk(),
-            VectorStorageEnum::MultiDenseAppendableMemmap(v) => v.is_on_disk(),
-            VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => v.is_on_disk(),
-            VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => v.is_on_disk(),
-            VectorStorageEnum::MultiDenseTurbo(v) => v.is_on_disk(),
-            VectorStorageEnum::EmptyDense(v) => v.is_on_disk(),
-            VectorStorageEnum::EmptySparse(v) => v.is_on_disk(),
+            VectorStorageEnum::MultiDenseVolatileHalf(v) => v.is_cold(),
+            VectorStorageEnum::MultiDenseAppendableMemmap(v) => v.is_cold(),
+            VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => v.is_cold(),
+            VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => v.is_cold(),
+            VectorStorageEnum::MultiDenseTurbo(v) => v.is_cold(),
+            VectorStorageEnum::EmptyDense(v) => v.is_cold(),
+            VectorStorageEnum::EmptySparse(v) => v.is_cold(),
         }
     }
 
@@ -1472,6 +1581,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.total_vector_count(),
             VectorStorageEnum::DenseMemmapByte(v) => v.total_vector_count(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.total_vector_count(),
+            VectorStorageEnum::DenseGraphInline(v) => v.total_vector_count(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.total_vector_count(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.total_vector_count(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.total_vector_count(),
@@ -1484,6 +1596,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.total_vector_count(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.total_vector_count(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.total_vector_count(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.total_vector_count(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.total_vector_count(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.total_vector_count(),
@@ -1513,6 +1626,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.get_vector::<P>(key),
             VectorStorageEnum::DenseMemmapByte(v) => v.get_vector::<P>(key),
             VectorStorageEnum::DenseMemmapHalf(v) => v.get_vector::<P>(key),
+            VectorStorageEnum::DenseGraphInline(v) => v.get_vector::<P>(key),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.get_vector::<P>(key),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.get_vector::<P>(key),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.get_vector::<P>(key),
@@ -1525,6 +1641,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.get_vector::<P>(key),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.get_vector::<P>(key),
             VectorStorageEnum::DenseTurboMemmap(v) => v.get_vector::<P>(key),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.get_vector::<P>(key),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.get_vector::<P>(key),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.get_vector::<P>(key),
@@ -1548,7 +1665,7 @@ impl VectorStorageRead for VectorStorageEnum {
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         match self {
             VectorStorageEnum::DenseVolatile(v) => v.read_vectors::<P, U>(keys, callback),
             #[cfg(test)]
@@ -1558,6 +1675,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.read_vectors::<P, U>(keys, callback),
             VectorStorageEnum::DenseMemmapByte(v) => v.read_vectors::<P, U>(keys, callback),
             VectorStorageEnum::DenseMemmapHalf(v) => v.read_vectors::<P, U>(keys, callback),
+            VectorStorageEnum::DenseGraphInline(v) => v.read_vectors::<P, U>(keys, callback),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.read_vectors::<P, U>(keys, callback),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.read_vectors::<P, U>(keys, callback),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.read_vectors::<P, U>(keys, callback),
@@ -1574,6 +1694,7 @@ impl VectorStorageRead for VectorStorageEnum {
                 v.read_vectors::<P, U>(keys, callback)
             }
             VectorStorageEnum::DenseTurboMemmap(v) => v.read_vectors::<P, U>(keys, callback),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.read_vectors::<P, U>(keys, callback),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.read_vectors::<P, U>(keys, callback),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
@@ -1611,6 +1732,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.get_vector_opt::<P>(key),
             VectorStorageEnum::DenseMemmapByte(v) => v.get_vector_opt::<P>(key),
             VectorStorageEnum::DenseMemmapHalf(v) => v.get_vector_opt::<P>(key),
+            VectorStorageEnum::DenseGraphInline(v) => v.get_vector_opt::<P>(key),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.get_vector_opt::<P>(key),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.get_vector_opt::<P>(key),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.get_vector_opt::<P>(key),
@@ -1623,6 +1747,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.get_vector_opt::<P>(key),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.get_vector_opt::<P>(key),
             VectorStorageEnum::DenseTurboMemmap(v) => v.get_vector_opt::<P>(key),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.get_vector_opt::<P>(key),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.get_vector_opt::<P>(key),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.get_vector_opt::<P>(key),
@@ -1652,6 +1777,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.is_deleted_vector(key),
             VectorStorageEnum::DenseMemmapByte(v) => v.is_deleted_vector(key),
             VectorStorageEnum::DenseMemmapHalf(v) => v.is_deleted_vector(key),
+            VectorStorageEnum::DenseGraphInline(v) => v.is_deleted_vector(key),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.is_deleted_vector(key),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.is_deleted_vector(key),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.is_deleted_vector(key),
@@ -1664,6 +1792,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.is_deleted_vector(key),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.is_deleted_vector(key),
             VectorStorageEnum::DenseTurboMemmap(v) => v.is_deleted_vector(key),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.is_deleted_vector(key),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.is_deleted_vector(key),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.is_deleted_vector(key),
@@ -1693,6 +1822,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.deleted_vector_count(),
             VectorStorageEnum::DenseMemmapByte(v) => v.deleted_vector_count(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.deleted_vector_count(),
+            VectorStorageEnum::DenseGraphInline(v) => v.deleted_vector_count(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.deleted_vector_count(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.deleted_vector_count(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.deleted_vector_count(),
@@ -1705,6 +1837,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.deleted_vector_count(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.deleted_vector_count(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.deleted_vector_count(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.deleted_vector_count(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.deleted_vector_count(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.deleted_vector_count(),
@@ -1734,6 +1867,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.deleted_vector_bitslice(),
             VectorStorageEnum::DenseMemmapByte(v) => v.deleted_vector_bitslice(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.deleted_vector_bitslice(),
+            VectorStorageEnum::DenseGraphInline(v) => v.deleted_vector_bitslice(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.deleted_vector_bitslice(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.deleted_vector_bitslice(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.deleted_vector_bitslice(),
@@ -1746,6 +1882,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.deleted_vector_bitslice(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.deleted_vector_bitslice(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.deleted_vector_bitslice(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.deleted_vector_bitslice(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.deleted_vector_bitslice(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.deleted_vector_bitslice(),
@@ -1775,6 +1912,9 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.available_vector_count(),
             VectorStorageEnum::DenseMemmapByte(v) => v.available_vector_count(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.available_vector_count(),
+            VectorStorageEnum::DenseGraphInline(v) => v.available_vector_count(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.available_vector_count(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.available_vector_count(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.available_vector_count(),
@@ -1787,6 +1927,7 @@ impl VectorStorageRead for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.available_vector_count(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.available_vector_count(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.available_vector_count(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.available_vector_count(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.available_vector_count(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.available_vector_count(),
@@ -1808,65 +1949,48 @@ impl VectorStorageRead for VectorStorageEnum {
 }
 
 impl VectorStorage for VectorStorageEnum {
-    fn insert_vector(
-        &mut self,
-        key: PointOffsetType,
-        vector: VectorRef,
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
+    fn insert_vector(&mut self, key: PointOffsetType, vector: VectorRef) -> OperationResult<()> {
         match self {
-            VectorStorageEnum::DenseVolatile(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseVolatile(v) => v.insert_vector(key, vector),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileByte(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseVolatileByte(v) => v.insert_vector(key, vector),
             #[cfg(test)]
-            VectorStorageEnum::DenseVolatileHalf(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::DenseMemmap(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::DenseMemmapByte(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::DenseMemmapHalf(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseVolatileHalf(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseMemmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseMemmapByte(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseMemmapHalf(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseGraphInline(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.insert_vector(key, vector),
 
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUring(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseUring(v) => v.insert_vector(key, vector),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringByte(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseUringByte(v) => v.insert_vector(key, vector),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseUringHalf(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseUringHalf(v) => v.insert_vector(key, vector),
 
-            VectorStorageEnum::DenseAppendableMemmap(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::DenseAppendableMemmapByte(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::DenseAppendableMemmapHalf(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::DenseTurboMemmap(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseAppendableMemmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseAppendableMemmapByte(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseTurboMemmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.insert_vector(key, vector),
             #[cfg(target_os = "linux")]
-            VectorStorageEnum::DenseTurboUring(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::DenseTurboAppendableMemmap(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::SparseVolatile(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::SparseMmap(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::MultiDenseVolatile(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::DenseTurboUring(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::SparseVolatile(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::SparseMmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::MultiDenseVolatile(v) => v.insert_vector(key, vector),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileByte(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
+            VectorStorageEnum::MultiDenseVolatileByte(v) => v.insert_vector(key, vector),
             #[cfg(test)]
-            VectorStorageEnum::MultiDenseVolatileHalf(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::MultiDenseAppendableMemmap(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => {
-                v.insert_vector(key, vector, hw_counter)
-            }
-            VectorStorageEnum::MultiDenseTurbo(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::EmptyDense(v) => v.insert_vector(key, vector, hw_counter),
-            VectorStorageEnum::EmptySparse(v) => v.insert_vector(key, vector, hw_counter),
+            VectorStorageEnum::MultiDenseVolatileHalf(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::MultiDenseAppendableMemmap(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::MultiDenseAppendableMemmapByte(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::MultiDenseAppendableMemmapHalf(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::MultiDenseTurbo(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::EmptyDense(v) => v.insert_vector(key, vector),
+            VectorStorageEnum::EmptySparse(v) => v.insert_vector(key, vector),
         }
     }
 
@@ -1880,6 +2004,9 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.flusher(),
             VectorStorageEnum::DenseMemmapByte(v) => v.flusher(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.flusher(),
+            VectorStorageEnum::DenseGraphInline(v) => v.flusher(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.flusher(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.flusher(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.flusher(),
@@ -1892,6 +2019,7 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.flusher(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.flusher(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.flusher(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.flusher(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.flusher(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.flusher(),
@@ -1921,6 +2049,9 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.files(),
             VectorStorageEnum::DenseMemmapByte(v) => v.files(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.files(),
+            VectorStorageEnum::DenseGraphInline(v) => v.files(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.files(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.files(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.files(),
@@ -1933,6 +2064,7 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.files(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.files(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.files(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.files(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.files(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.files(),
@@ -1962,6 +2094,9 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.immutable_files(),
             VectorStorageEnum::DenseMemmapByte(v) => v.immutable_files(),
             VectorStorageEnum::DenseMemmapHalf(v) => v.immutable_files(),
+            VectorStorageEnum::DenseGraphInline(v) => v.immutable_files(),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.immutable_files(),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.immutable_files(),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.immutable_files(),
@@ -1974,6 +2109,7 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.immutable_files(),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.immutable_files(),
             VectorStorageEnum::DenseTurboMemmap(v) => v.immutable_files(),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.immutable_files(),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.immutable_files(),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.immutable_files(),
@@ -2003,6 +2139,9 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseMemmap(v) => v.delete_vector(key),
             VectorStorageEnum::DenseMemmapByte(v) => v.delete_vector(key),
             VectorStorageEnum::DenseMemmapHalf(v) => v.delete_vector(key),
+            VectorStorageEnum::DenseGraphInline(v) => v.delete_vector(key),
+            VectorStorageEnum::DenseGraphInlineByte(v) => v.delete_vector(key),
+            VectorStorageEnum::DenseGraphInlineHalf(v) => v.delete_vector(key),
 
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseUring(v) => v.delete_vector(key),
@@ -2015,6 +2154,7 @@ impl VectorStorage for VectorStorageEnum {
             VectorStorageEnum::DenseAppendableMemmapByte(v) => v.delete_vector(key),
             VectorStorageEnum::DenseAppendableMemmapHalf(v) => v.delete_vector(key),
             VectorStorageEnum::DenseTurboMemmap(v) => v.delete_vector(key),
+            VectorStorageEnum::DenseTurboGraphInline(v) => v.delete_vector(key),
             #[cfg(target_os = "linux")]
             VectorStorageEnum::DenseTurboUring(v) => v.delete_vector(key),
             VectorStorageEnum::DenseTurboAppendableMemmap(v) => v.delete_vector(key),

@@ -5,7 +5,8 @@ use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitslice::StoredBitSlice;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
-    CachedReadFs, OkNotFound, OpenOptions, Populate, TypedStorage, UniversalRead, UniversalReadFs,
+    CachedReadFs, OkNotFound, OkUnchanged, OpenOptions, Populate, TypedStorage, UioResult,
+    UniversalRead, UniversalReadFs,
 };
 use roaring::RoaringBitmap;
 
@@ -38,6 +39,9 @@ pub struct ReadOnlyRoaringFlags<S: UniversalRead> {
     /// through `&self` from many threads. On a race both threads may build a
     /// bitmap; the first to finish wins and the loser's copy is dropped.
     bitmap: OnceLock<RoaringBitmap>,
+    /// Points whose flags are cleared in RAM, though the file keeps them: taken off the
+    /// bitmap whenever it is materialized or resynced, see [`Self::remove`].
+    removed: RoaringBitmap,
     /// Backing bitslice, used by the lazy [`Self::bitmap`] scan. Replaced with
     /// a freshly opened handle on every [`Self::live_reload`].
     storage: StoredBitSlice<S>,
@@ -63,7 +67,7 @@ fn open_options(populate: Populate) -> OpenOptions {
 fn read_status_len<S: UniversalRead>(
     fs: &impl UniversalReadFs<File = S>,
     directory: &Path,
-) -> OperationResult<usize> {
+) -> UioResult<usize> {
     let file = fs.open(
         status_file(directory),
         open_options(Populate::No),
@@ -83,24 +87,22 @@ impl<S: UniversalRead> ReadOnlyRoaringFlags<S> {
         populate: Populate,
     ) -> OperationResult<bool> {
         // Status file.
-        if fs
-            .schedule_prefetch(
-                &status_file(directory),
-                Some(open_options(Populate::PreferBackground)),
-                None,
-            )
-            .ok_not_found()?
-            .is_none()
-        {
+        let status_path = status_file(directory);
+        if !fs.exists(&status_path)? {
             return Ok(false);
         }
+        fs.schedule_open(
+            &status_path,
+            Some(open_options(Populate::PreferBackground)),
+            None,
+        );
 
         // Bitslice
-        fs.schedule_prefetch(
+        fs.schedule_open(
             &directory.join(FLAGS_FILE),
             Some(open_options(populate)),
             None,
-        )?;
+        );
 
         Ok(true)
     }
@@ -130,6 +132,7 @@ impl<S: UniversalRead> ReadOnlyRoaringFlags<S> {
 
         Ok(Some(Self {
             bitmap: OnceLock::new(),
+            removed: RoaringBitmap::new(),
             storage,
             len,
             directory: directory.to_path_buf(),
@@ -156,7 +159,40 @@ impl<S: UniversalRead> ReadOnlyRoaringFlags<S> {
         )
         .expect("iter_ones iterates in sorted order");
 
-        Ok(self.bitmap.get_or_init(|| bitmap))
+        Ok(self.bitmap.get_or_init(|| bitmap - &self.removed))
+    }
+
+    /// Clear the flags of `points` in RAM, now if the bitmap is materialized, or when it
+    /// is. They stay cleared through [`Self::live_reload`].
+    pub fn remove(&mut self, points: impl IntoIterator<Item = PointOffsetType>) {
+        self.removed.extend(points);
+        if let Some(bitmap) = self.bitmap.get_mut() {
+            *bitmap -= &self.removed;
+        }
+    }
+
+    pub fn live_preload<Fs: CachedReadFs<File = S>>(&self, cached_fs: &Fs) {
+        let directory = self.directory.as_path();
+
+        // Bitslice
+        let populate = if self.bitmap.get().is_some() {
+            Populate::PreferBackground
+        } else {
+            Populate::No
+        };
+
+        cached_fs.reschedule_open(
+            &directory.join(FLAGS_FILE),
+            Some(open_options(populate)),
+            None,
+        );
+
+        // Status file.
+        cached_fs.reschedule_open(
+            &status_file(directory),
+            Some(open_options(Populate::PreferBackground)),
+            None,
+        );
     }
 
     /// Refresh to the current on-disk state.
@@ -178,26 +214,32 @@ impl<S: UniversalRead> ReadOnlyRoaringFlags<S> {
     ///
     /// [1]: crate::common::live_reload::LiveReload
     pub fn live_reload(&mut self, fs: &impl UniversalReadFs<File = S>) -> OperationResult<()> {
-        let storage = StoredBitSlice::<S>::open(
+        if let Some(storage) = StoredBitSlice::<S>::open(
             fs,
             self.directory.join(FLAGS_FILE),
             open_options(Populate::No),
             Default::default(),
-        )?;
+        )
+        .ok_unchanged()?
+        {
+            if let Some(bitmap) = self.bitmap.get_mut() {
+                *bitmap = RoaringBitmap::from_sorted_iter(
+                    storage.iter_ones()?.map(|i| i as PointOffsetType),
+                )
+                .expect("iter_ones iterates in sorted order")
+                    - &self.removed;
+            }
 
-        if let Some(bitmap) = self.bitmap.get_mut() {
-            *bitmap =
-                RoaringBitmap::from_sorted_iter(storage.iter_ones()?.map(|i| i as PointOffsetType))
-                    .expect("iter_ones iterates in sorted order");
+            self.storage = storage;
         }
-
-        self.storage = storage;
 
         // The logical length grows as points are appended; refresh it so
         // length-driven readers (the null index's `iter_falses`) stay correct.
         // Once the index exists its status file always does, so absence here is
         // a genuine not-found (segment removed mid-reload), not a lazy file.
-        self.len = read_status_len::<S>(fs, &self.directory)?;
+        if let Some(new_len) = read_status_len(fs, &self.directory).ok_unchanged()? {
+            self.len = new_len;
+        }
 
         Ok(())
     }
@@ -230,7 +272,7 @@ mod tests {
 
     use crate::common::universal_io::{
         DiskCache, DiskCacheConfig, DiskCacheFs, DiskCacheFsContext, MmapFile, MmapFs,
-        UniversalReadFileOps,
+        UniversalReadFs,
     };
     use tempfile::Builder;
 

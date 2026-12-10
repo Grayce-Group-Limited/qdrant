@@ -1,6 +1,5 @@
-use std::sync::atomic::AtomicBool;
-
-use crate::common::counter::hardware_accumulator::HwMeasurementAcc;
+use crate::common::ambient;
+use crate::common::reason::Reason;
 use crate::common::types::DeferredBehavior;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::types::{ExtendedPointId, WithPayload, WithPayloadInterface, WithVector};
@@ -16,6 +15,8 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
         with_payload: Option<WithPayloadInterface>,
         with_vector: Option<WithVector>,
     ) -> OperationResult<Vec<RecordInternal>> {
+        self.check_stopped()?;
+        let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
         let with_payload =
             WithPayload::from(with_payload.unwrap_or(WithPayloadInterface::Bool(true)));
         let with_vector = with_vector.unwrap_or(WithVector::Bool(false));
@@ -25,10 +26,10 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
             point_ids,
             &with_payload,
             &with_vector,
-            &AtomicBool::new(false),
-            HwMeasurementAcc::disposable_edge(),
+            &self.is_stopped,
             DeferredBehavior::VisibleOnly,
         )?;
+        self.check_stopped()?;
 
         let points: Vec<_> = point_ids
             .iter()

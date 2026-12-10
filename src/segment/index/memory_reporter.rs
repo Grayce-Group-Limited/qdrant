@@ -1,9 +1,5 @@
-use crate::segment::common::memory_usage::{
-    ComponentMemoryUsage, FileStorageIntent, MemoryReporter,
-};
-use crate::segment::index::vector_index_base::{
-    VectorIndex as _, VectorIndexEnum, VectorIndexRead as _,
-};
+use crate::segment::common::memory_usage::{ComponentMemoryUsage, FileStorageIntent, MemoryReporter};
+use crate::segment::index::vector_index_base::{VectorIndex as _, VectorIndexEnum, VectorIndexRead as _};
 
 impl MemoryReporter for VectorIndexEnum {
     fn memory_usage(&self) -> ComponentMemoryUsage {
@@ -26,7 +22,7 @@ impl MemoryReporter for VectorIndexEnum {
                 } else {
                     // Links are backed by a live mmap handle: residency is
                     // tracked via the page cache, intent depends on on_disk config.
-                    let intent = if index.is_on_disk() {
+                    let intent = if index.is_cold() {
                         FileStorageIntent::OnDisk
                     } else {
                         FileStorageIntent::Cached

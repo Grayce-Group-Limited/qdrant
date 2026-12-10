@@ -1,43 +1,44 @@
-// Modified from published qdrant-edge 0.8.0 to add consuming terminal finish.
-// See provenance/README.md.
-
 mod optimize;
 mod shard_read;
 mod snapshots;
 mod update;
+mod update_log;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crate::common::ambient;
+use crate::common::reason::Reason;
 use crate::common::save_on_disk::SaveOnDisk;
-use crate::segment::common::operation_error::{OperationError, OperationResult};
-use crate::segment::entry::ReadSegmentEntry as _;
-use crate::segment::segment_constructor::{load_segment, normalize_segment_dir};
-use crate::shard::files::{PAYLOAD_INDEX_CONFIG_FILE, SEGMENTS_PATH, segment_manifest_path};
-use crate::shard::operations::CollectionUpdateOperations;
-use crate::shard::segment_holder::locked::LockedSegmentHolder;
-use crate::shard::segment_holder::{FlushMode, SegmentHolder};
-use crate::shard::segment_manifest::SegmentsManifest;
-use crate::shard::wal::SerdeWal;
-use crate::wal::WalOptions;
 use fs_err as fs;
 use parking_lot::Mutex;
+use crate::segment::common::operation_error::{OperationError, OperationResult};
+use crate::segment::entry::{NonAppendableSegmentEntry as _, ReadSegmentEntry as _};
+use crate::segment::pending_changes::PersistedProxyChanges;
+use crate::segment::segment_constructor::{build_segment, load_segment, normalize_segment_dir};
+use crate::segment::types::SeqNumberType;
+use crate::shard::files::{SEGMENTS_PATH, WAL_PATH, segment_manifest_path};
+use crate::shard::segment_holder::locked::LockedSegmentHolder;
+use crate::shard::segment_holder::{FlushMode, PostFlushOutcome, SegmentHolder};
+use crate::shard::segment_manifest::SegmentsManifest;
+use crate::shard::wal::SerdeWal;
 use uuid::Uuid;
+use crate::wal::WalOptions;
 
+use self::update_log::UpdateLog;
 use crate::edge::config::optimizers::EdgeOptimizersConfig;
 use crate::edge::config::shard::{EDGE_CONFIG_FILE, EdgeConfig};
 use crate::edge::read_view::build_segment_pool;
 
 #[derive(Debug)]
 pub struct EdgeShard {
-    finish_started: bool,
     path: PathBuf,
     /// Shared so long-lived closures (e.g. the optimizer's live vector-name provider) can read the
     /// current config after `&self` borrows expire.
     config: Arc<SaveOnDisk<EdgeConfig>>,
-    wal: Mutex<SerdeWal<CollectionUpdateOperations>>,
+    update_log: Mutex<UpdateLog>,
     segments: LockedSegmentHolder,
     /// Segment manifest (`segments/manifest.json`), kept in sync with the live segment set so a
     /// read-only follower can discover segments without scanning. `Some` only when the
@@ -48,50 +49,13 @@ pub struct EdgeShard {
     search_pool: Arc<rayon::ThreadPool>,
 }
 
-/// Outcomes observed before destroying the consumed shard owner.
-///
-/// A returned report means the retained WAL workers were joined and this shard was
-/// destroyed, even when a phase returned an error or a worker panicked. It does not
-/// revoke independently acquired read views or other escaped storage owners.
-/// Segment errors retain the SDK error; existing lower-level conversions may have
-/// already discarded underlying IO sources.
-#[derive(Debug)]
-pub struct EdgeFinishReport {
-    pub retired: Option<std::thread::Result<std::io::Result<()>>>,
-    pub current: std::io::Result<()>,
-    pub creator: Option<std::thread::Result<std::io::Result<()>>>,
-    pub segments: OperationResult<crate::segment::types::SeqNumberType>,
-    _completed: (),
-}
-
-const WAL_PATH: &str = "wal";
 impl EdgeShard {
-    /// Drain the retained WAL workers, flush current WAL and segments, and destroy
-    /// this owner. Returned phase errors do not skip subsequent phases.
-    ///
-    /// Synchronous phase or destructor panics propagate without returning a report.
-    /// Drop never repeats its log-only flush after this method starts, including
-    /// during unwinding. This is not a retry API or a universal resource revocation.
-    pub fn finish(mut self) -> EdgeFinishReport {
-        self.finish_started = true;
-        let wal = self.wal.get_mut().finish();
-        let segments = self.segments.read().flush_all(FlushMode::Sync, true);
-        let report = EdgeFinishReport {
-            retired: wal.retired,
-            current: wal.current,
-            creator: wal.creator,
-            segments,
-            _completed: (),
-        };
-        drop(self);
-        report
-    }
-
     /// Create a new edge shard at `path` with the given configuration.
     ///
-    /// Fails if the shard already exists (i.e. the segments directory contains any segment).
+    /// Creates `path` (and any missing parents) if it does not exist yet. Fails if the shard
+    /// already exists (i.e. the segments directory contains any segment).
     /// Configuration is required and is persisted to `edge_config.json`. WAL
-    /// behavior follows `config.wal_options` (defaults to 32 MiB segments
+    /// behavior follows `config.wal_enabled` and `config.wal_options` (defaults to 32 MiB segments
     /// when unset).
     pub fn new(path: &Path, config: EdgeConfig) -> OperationResult<Self> {
         if has_existing_segments(path) {
@@ -100,12 +64,22 @@ impl EdgeShard {
             ));
         }
 
-        let wal_options = config.wal_options.clone().unwrap_or_default();
-        let (wal, segments_path) = ensure_dirs_and_open_wal(path, wal_options)?;
+        fs::create_dir_all(path).map_err(|err| {
+            OperationError::service_error(format!("failed to create edge shard directory: {err}"))
+        })?;
+
+        let update_log = if config.wal_enabled() {
+            open_wal(path, config.wal_options.clone().unwrap_or_default())?
+        } else {
+            UpdateLog::Disabled {
+                last_operation_id: 0,
+            }
+        };
+        let segments_path = ensure_segments_dir(path)?;
         config.save(path)?;
 
         let mut segments = SegmentHolder::default();
-        ensure_appendable_segment(&mut segments, path, &segments_path, &config)?;
+        ensure_appendable_segment(&mut segments, &segments_path, &config)?;
 
         let search_pool = build_segment_pool(
             "edge-search",
@@ -122,10 +96,9 @@ impl EdgeShard {
         let segment_manifest = init_segment_manifest(path, &segments)?;
 
         Ok(Self {
-            finish_started: false,
             path: path.into(),
             config,
-            wal: parking_lot::Mutex::new(wal),
+            update_log: parking_lot::Mutex::new(update_log),
             segments: LockedSegmentHolder::new(segments),
             segment_manifest,
             search_pool,
@@ -144,20 +117,27 @@ impl EdgeShard {
     /// provided (non-empty), they are validated for compatibility against the loaded segments;
     /// if not, they are taken from the persisted config or the segments themselves.
     ///
-    /// Fails if no segments exist and no config can be loaded or inferred.
+    /// Fails if `path` is not an existing directory, or if no segments exist and no config can be
+    /// loaded or inferred.
+    ///
+    /// WAL operations not yet persisted by the segments, e.g. those left by a crash, are re-applied
+    /// before the shard is returned. With the WAL disabled, an existing WAL (e.g. from a restored
+    /// snapshot) is still re-applied, then persisted into the segments and removed.
     ///
     /// To override WAL options (e.g. for embedded/mobile deployments where
     /// the default 32 MiB segment capacity is too large), set
     /// [`EdgeConfig::wal_options`] on the supplied config.
     pub fn load(path: &Path, config: Option<EdgeConfig>) -> OperationResult<Self> {
+        if !path.is_dir() {
+            return Err(OperationError::service_error(format!(
+                "cannot load edge shard: directory {} does not exist",
+                path.display(),
+            )));
+        }
+
         let resolved = resolve_initial_config(path, config)?;
 
-        let wal_options = resolved
-            .as_ref()
-            .and_then(|c| c.wal_options.clone())
-            .unwrap_or_default();
-        let (wal, segments_path) = ensure_dirs_and_open_wal(path, wal_options)?;
-
+        let segments_path = ensure_segments_dir(path)?;
         let (mut segments, derived) = load_segments(&segments_path)?;
 
         let config = match (resolved, derived) {
@@ -183,7 +163,15 @@ impl EdgeShard {
             }
         };
 
-        ensure_appendable_segment(&mut segments, path, &segments_path, &config)?;
+        ensure_appendable_segment(&mut segments, &segments_path, &config)?;
+
+        let update_log = if config.wal_enabled() || path.join(WAL_PATH).exists() {
+            open_wal(path, config.wal_options.clone().unwrap_or_default())?
+        } else {
+            UpdateLog::Disabled {
+                last_operation_id: max_segment_version(&segments),
+            }
+        };
 
         let search_pool = build_segment_pool(
             "edge-search",
@@ -199,15 +187,21 @@ impl EdgeShard {
 
         let segment_manifest = init_segment_manifest(path, &segments)?;
 
-        Ok(Self {
-            finish_started: false,
+        let shard = Self {
             path: path.into(),
             config,
-            wal: parking_lot::Mutex::new(wal),
+            update_log: parking_lot::Mutex::new(update_log),
             segments: LockedSegmentHolder::new(segments),
             segment_manifest,
             search_pool,
-        })
+        };
+
+        shard.replay_wal()?;
+        if !shard.config.read().wal_enabled() {
+            shard.remove_wal()?;
+        }
+
+        Ok(shard)
     }
 
     /// Rebuild and persist the segment manifest from the current live segment set, when enabled.
@@ -241,10 +235,7 @@ impl EdgeShard {
     }
 
     /// Update global HNSW config and persist. Does not change per-vector HNSW.
-    pub fn set_hnsw_config(
-        &self,
-        hnsw_config: crate::segment::types::HnswConfig,
-    ) -> OperationResult<()> {
+    pub fn set_hnsw_config(&self, hnsw_config: crate::segment::types::HnswConfig) -> OperationResult<()> {
         self.config
             .write(|cfg| cfg.set_hnsw_config(hnsw_config))
             .map_err(|e| OperationError::service_error(e.to_string()))
@@ -293,27 +284,47 @@ impl EdgeShard {
     /// same blocking-lock semantics those operations already use. Still fallible:
     /// a genuine WAL/segment flush I/O error is surfaced instead of panicking.
     ///
-    /// Must not be called while already holding the `wal` mutex or a `segments`
+    /// Must not be called while already holding the `update_log` mutex or a `segments`
     /// guard on the same thread — parking_lot locks are non-reentrant and would
     /// self-deadlock. No current caller does (the FFI boundary, `Drop`, the
     /// Python bindings, and tests all invoke it without holding those locks).
     pub fn flush(&self) -> OperationResult<()> {
-        self.wal
-            .lock()
-            .flush()
-            .map_err(|e| OperationError::service_error(format!("WAL flush failed: {e}")))?;
+        self.update_log.lock().flush()?;
 
-        self.segments.read().flush_all(FlushMode::Sync, true)?;
+        let persisted_version = self.segments.read().flush_all(FlushMode::Sync, true)?;
+
+        // Keeps the newest closed segment, which `Wal::open` needs to restore operation numbering.
+        self.update_log.lock().ack(persisted_version)?;
 
         Ok(())
+    }
+
+    /// Switch a shard with the WAL disabled from the WAL found on load to plain numbering: persist
+    /// what the WAL replay applied, then delete the WAL.
+    fn remove_wal(&self) -> OperationResult<()> {
+        let mut update_log = self.update_log.lock();
+        if let UpdateLog::Disabled {
+            last_operation_id: _,
+        } = *update_log
+        {
+            return Ok(());
+        }
+
+        let segments = self.segments.read();
+        segments.flush_all(FlushMode::Sync, true)?;
+        // Replacing the log closes the WAL, so its directory can be removed.
+        *update_log = UpdateLog::Disabled {
+            last_operation_id: max_segment_version(&segments),
+        };
+        fs::remove_dir_all(self.path.join(WAL_PATH)).map_err(|err| {
+            OperationError::service_error(format!("failed to remove WAL directory: {err}"))
+        })
     }
 }
 
 impl Drop for EdgeShard {
     fn drop(&mut self) {
-        if !self.finish_started
-            && let Err(e) = self.flush()
-        {
+        if let Err(e) = self.flush() {
             log::error!("EdgeShard flush during drop failed: {e}");
         }
     }
@@ -368,10 +379,7 @@ fn has_existing_segments(path: &Path) -> bool {
     false
 }
 
-fn ensure_dirs_and_open_wal(
-    path: &Path,
-    wal_options: WalOptions,
-) -> OperationResult<(SerdeWal<CollectionUpdateOperations>, PathBuf)> {
+fn open_wal(path: &Path, wal_options: WalOptions) -> OperationResult<UpdateLog> {
     let wal_path = path.join(WAL_PATH);
     if !wal_path.exists() {
         fs::create_dir(&wal_path).map_err(|err| {
@@ -382,15 +390,26 @@ fn ensure_dirs_and_open_wal(
     let wal = SerdeWal::new(&wal_path, wal_options).map_err(|err| {
         OperationError::service_error(format!("failed to open WAL {}: {err}", wal_path.display(),))
     })?;
+    Ok(UpdateLog::Wal(Box::new(wal)))
+}
 
+fn ensure_segments_dir(path: &Path) -> OperationResult<PathBuf> {
     let segments_path = path.join(SEGMENTS_PATH);
     if !segments_path.exists() {
         fs::create_dir(&segments_path).map_err(|err| {
             OperationError::service_error(format!("failed to create segments directory: {err}"))
         })?;
     }
+    Ok(segments_path)
+}
 
-    Ok((wal, segments_path))
+/// Highest operation number applied to any of the segments.
+fn max_segment_version(segments: &SegmentHolder) -> SeqNumberType {
+    segments
+        .iter()
+        .map(|(_, segment)| segment.get().read().version())
+        .max()
+        .unwrap_or(0)
 }
 
 /// The provided → persisted layers of the config fallback chain (the derived-from-segments layer
@@ -405,6 +424,18 @@ fn resolve_initial_config(
         None => None,
     };
     Ok(match (config, persisted) {
+        // Operation numbers come from the WAL when it is enabled and from the segments when it is
+        // not, so switching modes on an existing shard could number new updates below stored data
+        (Some(provided), Some(persisted))
+            if provided.wal_enabled.is_some()
+                && provided.wal_enabled() != persisted.wal_enabled() =>
+        {
+            return Err(OperationError::validation_error(format!(
+                "wal_enabled cannot be changed after the shard is created \
+                 (the shard was created with wal_enabled={})",
+                persisted.wal_enabled(),
+            )));
+        }
         // Provided config wins, but parameters it leaves unspecified keep their persisted values
         (Some(provided), Some(persisted)) => Some(provided.fill_unspecified_from(&persisted)),
         (Some(provided), None) => Some(provided),
@@ -416,7 +447,7 @@ fn resolve_initial_config(
 ///
 /// Skips non-directories, hidden (`.`-prefixed) entries, and (via [`normalize_segment_dir`])
 /// `.deleted` leftovers and segments without a written `version.info`. Shared by [`EdgeShard`]
-/// loading and by the read-only follower's refresh, so both observe the same segment set.
+/// loading and by the read-only follower's live_reload, so both observe the same segment set.
 pub(crate) fn scan_segment_dirs(segments_path: &Path) -> OperationResult<HashMap<Uuid, PathBuf>> {
     let segments_dir = fs::read_dir(segments_path).map_err(|err| {
         OperationError::service_error(format!("failed to read segments directory: {err}"))
@@ -475,13 +506,19 @@ fn load_segments(segments_path: &Path) -> OperationResult<(SegmentHolder, Option
     segment_dirs.sort_unstable_by_key(|(segment_uuid, _)| *segment_uuid);
 
     for (segment_uuid, segment_path) in segment_dirs {
-        let mut segment = load_segment(&segment_path, segment_uuid, None, &AtomicBool::new(false))
-            .map_err(|err| {
-                OperationError::service_error(format!(
-                    "failed to load segment {}: {err}",
-                    segment_path.display(),
-                ))
-            })?;
+        let mut segment = load_segment(
+            &segment_path,
+            segment_uuid,
+            None,
+            &AtomicBool::new(false),
+            false,
+        )
+        .map_err(|err| {
+            OperationError::service_error(format!(
+                "failed to load segment {}: {err}",
+                segment_path.display(),
+            ))
+        })?;
 
         let segment_cfg = segment.config();
         if let Some(acc) = derived.as_ref() {
@@ -502,7 +539,36 @@ fn load_segments(segments_path: &Path) -> OperationResult<(SegmentHolder, Option
             ))
         })?;
 
+        // Replay pending changes persisted by proxy segments onto this segment. Buffered proxy
+        // state that made it to disk does not hold back the WAL acknowledge, so it must be
+        // recovered here, before WAL replay. The log files are only safe to remove once the
+        // segment durably persists past `recovered.ready_at`; that is deferred to a post-flush
+        // action.
+        let recovered = crate::segment::pending_changes::recover_pending_changes(
+            &mut segment,
+            PersistedProxyChanges::Replay,
+        )
+        .map_err(|err| {
+            OperationError::service_error(format!(
+                "failed to recover pending proxy changes of segment {}: {err}",
+                segment_path.display(),
+            ))
+        })?;
+
         segments.add_new(segment);
+
+        if !recovered.log_files.is_empty() {
+            segments.register_post_flush_action(
+                recovered.ready_at,
+                recovered.ready_at,
+                move || {
+                    for path in &recovered.log_files {
+                        fs::remove_file(path)?;
+                    }
+                    Ok(PostFlushOutcome::Done)
+                },
+            );
+        }
     }
 
     Ok((segments, derived))
@@ -510,7 +576,6 @@ fn load_segments(segments_path: &Path) -> OperationResult<(SegmentHolder, Option
 
 fn ensure_appendable_segment(
     segments: &mut SegmentHolder,
-    path: &Path,
     segments_path: &Path,
     config: &EdgeConfig,
 ) -> OperationResult<()> {
@@ -518,21 +583,22 @@ fn ensure_appendable_segment(
         return Ok(());
     }
 
-    let payload_index_schema_path = path.join(PAYLOAD_INDEX_CONFIG_FILE);
-    let payload_index_schema = SaveOnDisk::load_or_init_default(&payload_index_schema_path)
-        .map_err(|err| {
-            OperationError::service_error(format!(
-                "failed to initialize payload index schema file {}: {err}",
-                payload_index_schema_path.display(),
-            ))
-        })?;
+    // Edge has no shard-level index schema; the segments are the source of truth. Seed the new
+    // segment with the union of indexes present in the loaded ones, like the optimizer does for
+    // its CoW segment via `replicate_field_indexes`.
+    let indexed_fields: HashMap<_, _> = segments
+        .iter()
+        .flat_map(|(_, segment)| segment.get().read().get_indexed_fields())
+        .collect();
 
-    segments.create_appendable_segment(
-        segments_path,
-        config.plain_segment_config(),
-        Arc::new(payload_index_schema),
-        None,
-    )?;
+    let (mut segment, token) =
+        build_segment(segments_path, &config.plain_segment_config(), None, true)?;
+    let _scope = ambient::unmeasured_guard(Reason::EDGE_UNMEASURED);
+    for (key, schema) in &indexed_fields {
+        segment.create_field_index(0, key, Some(schema))?;
+    }
+    segments.sync_segment_manifest(Some(token))?;
+    segments.add_new(segment);
 
     debug_assert!(segments.has_appendable_segment());
     Ok(())

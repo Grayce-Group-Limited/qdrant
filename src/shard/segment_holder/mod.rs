@@ -1,6 +1,7 @@
 mod flush;
 pub mod locked;
 pub use flush::FlushMode;
+mod proxy;
 pub mod read_points;
 mod snapshot;
 #[cfg(test)]
@@ -8,18 +9,24 @@ mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use ahash::{AHashMap, AHashSet};
+use crate::common::ambient;
 use crate::common::process_counter::ProcessCounter;
+use crate::common::reason::reason;
 use crate::common::save_on_disk::SaveOnDisk;
 use crate::common::toposort::TopoSort;
 use crate::common::types::{DeferredBehavior, PointOffsetType};
+use itertools::Itertools;
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use rand::seq::IndexedRandom;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::entry::{
@@ -28,13 +35,9 @@ use crate::segment::entry::{
 use crate::segment::segment::Segment;
 use crate::segment::segment_constructor::build_segment;
 use crate::segment::types::{
-    ExtendedPointId, Payload, PointIdType, SegmentConfig, SeqNumberType, VectorNameBuf,
-    WithPayload, WithVector,
+    ExtendedPointId, Payload, PointIdType, RawPayload, SegmentConfig, SeqNumberType, VectorNameBuf,
+    WithVector,
 };
-use ahash::{AHashMap, AHashSet};
-use itertools::Itertools;
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
-use rand::seq::IndexedRandom;
 use smallvec::SmallVec;
 
 use crate::shard::locked_segment::{DropDataOutcome, LockedSegment};
@@ -229,11 +232,8 @@ impl SegmentHolder {
         }
 
         let manifest = SegmentsManifest::from_segment_holder(self);
-        let manifest = SaveOnDisk::new(
-            crate::shard::files::segment_manifest_path(shard_path),
-            manifest,
-        )
-        .map_err(|err| {
+        let manifest = SaveOnDisk::new(crate::shard::files::segment_manifest_path(shard_path), manifest)
+            .map_err(|err| {
             OperationError::service_error(format!("failed to write segment manifest: {err}"))
         })?;
         self.segment_manifest = Some(Arc::new(manifest));
@@ -431,6 +431,75 @@ impl SegmentHolder {
     /// Return appendable segment IDs sorted by IDs
     pub fn appendable_segments_ids(&self) -> Vec<SegmentId> {
         self.appendable_segments.keys().copied().collect()
+    }
+
+    /// Whether `segment` is smaller than `max_segment_size_bytes`.
+    ///
+    /// A segment that cannot be measured right now counts as having capacity, the size cap is
+    /// best effort.
+    fn segment_has_capacity(segment: &LockedSegment, max_segment_size_bytes: NonZeroUsize) -> bool {
+        let segment_arc = segment.get();
+        let Some(segment) = segment_arc.try_read() else {
+            return true;
+        };
+        match segment.max_available_vectors_size_in_bytes() {
+            Ok(size) => size < max_segment_size_bytes.get(),
+            Err(err) => {
+                log::error!("Failed to get segment size, ignoring: {err}");
+                true
+            }
+        }
+    }
+
+    /// Return appendable segment IDs smaller than `max_segment_size_bytes`, sorted by IDs.
+    fn eligible_appendable_segments_ids(
+        &self,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> Vec<SegmentId> {
+        let Some(max_segment_size_bytes) = max_segment_size_bytes else {
+            return self.appendable_segments_ids();
+        };
+
+        self.appendable_segments
+            .iter()
+            .filter(|(_, segment)| Self::segment_has_capacity(segment, max_segment_size_bytes))
+            .map(|(segment_id, _)| *segment_id)
+            .collect()
+    }
+
+    /// Whether at least one appendable segment is smaller than `max_segment_size_bytes`.
+    /// Also `false` when there is no appendable segment at all.
+    pub fn has_appendable_segment_with_capacity(
+        &self,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> bool {
+        let Some(max_segment_size_bytes) = max_segment_size_bytes else {
+            return !self.appendable_segments.is_empty();
+        };
+
+        self.appendable_segments
+            .values()
+            .any(|segment| Self::segment_has_capacity(segment, max_segment_size_bytes))
+    }
+
+    /// Candidate destinations for copy-on-write moves, computed lazily on the first move and
+    /// kept in `cache` for the rest of the call.
+    ///
+    /// Falls back to all appendable segments when none is below the cap, a write must not fail
+    /// for lack of capacity.
+    fn cow_destination_candidates<'a>(
+        &self,
+        cache: &'a mut Option<Vec<SegmentId>>,
+        max_segment_size_bytes: Option<NonZeroUsize>,
+    ) -> &'a [SegmentId] {
+        cache.get_or_insert_with(|| {
+            let eligible = self.eligible_appendable_segments_ids(max_segment_size_bytes);
+            if eligible.is_empty() {
+                self.appendable_segments_ids()
+            } else {
+                eligible
+            }
+        })
     }
 
     /// Return non-appendable segment IDs sorted by IDs
@@ -796,9 +865,19 @@ impl SegmentHolder {
             &mut RwLockUpgradableReadGuard<dyn SegmentEntry + 'static>,
         ) -> OperationResult<bool>,
     {
+        self.apply_segments_with_id(|_id, segment| f(segment))
+    }
+
+    pub fn apply_segments_with_id<F>(&self, mut f: F) -> OperationResult<usize>
+    where
+        F: FnMut(
+            SegmentId,
+            &mut RwLockUpgradableReadGuard<dyn SegmentEntry + 'static>,
+        ) -> OperationResult<bool>,
+    {
         let mut processed_segments = 0;
-        for (_id, segment) in self.iter() {
-            let is_applied = f(&mut segment.get().upgradable_read())?;
+        for (id, segment) in self.iter() {
+            let is_applied = f(id, &mut segment.get().upgradable_read())?;
             processed_segments += usize::from(is_applied);
         }
         Ok(processed_segments)
@@ -841,7 +920,6 @@ impl SegmentHolder {
     pub fn apply_points<F>(
         &self,
         ids: &[PointIdType],
-        hw_counter: &HardwareCounterCell,
         mut point_operation: F,
     ) -> OperationResult<usize>
     where
@@ -854,7 +932,7 @@ impl SegmentHolder {
         let (to_update, to_delete) = self.find_points_to_update_and_delete(ids);
 
         // Delete old points first, because we want to handle copy-on-write in multiple proxy segments properly
-        self.delete_points_from_segments(to_delete, hw_counter)?;
+        self.delete_points_from_segments(to_delete)?;
 
         // Apply point operations to selected segments
         let mut applied_points = 0;
@@ -875,7 +953,6 @@ impl SegmentHolder {
     pub fn delete_points_from_segments(
         &self,
         to_delete: AHashMap<SegmentId, Vec<PointIdType>>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         for (segment_id, points) in to_delete {
             let segment = self.get(segment_id).unwrap();
@@ -884,7 +961,7 @@ impl SegmentHolder {
 
             for point_id in points {
                 if let Some(version) = write_segment.point_version(point_id) {
-                    write_segment.delete_point(version, point_id, hw_counter)?;
+                    write_segment.delete_point(version, point_id)?;
                 }
             }
         }
@@ -894,13 +971,9 @@ impl SegmentHolder {
     /// This operation deduplicates subset of points across all segments.
     /// It scans all segments for presence of the points, detects points with the highest version,
     /// and removes all other versions of the points from all segments.
-    pub fn deduplicate_points(
-        &self,
-        points: &[PointIdType],
-        hw_counter: &HardwareCounterCell,
-    ) -> OperationResult<()> {
+    pub fn deduplicate_points(&self, points: &[PointIdType]) -> OperationResult<()> {
         let (_to_keep, to_delete) = self.find_points_to_update_and_delete(points);
-        self.delete_points_from_segments(to_delete, hw_counter)
+        self.delete_points_from_segments(to_delete)
     }
 
     /// Try to acquire read lock over the given segment with increasing wait time.
@@ -908,8 +981,10 @@ impl SegmentHolder {
     fn aloha_lock_segment_read(
         segment: &'_ RwLock<dyn StorageSegmentEntry>,
     ) -> RwLockReadGuard<'_, dyn StorageSegmentEntry> {
+        let start = Instant::now();
         let mut interval = Duration::from_nanos(100);
-        loop {
+
+        for i in 0u64.. {
             if let Some(guard) = segment.try_read_for(interval) {
                 return guard;
             }
@@ -917,10 +992,14 @@ impl SegmentHolder {
             interval = interval.saturating_mul(2);
             if interval.as_secs() >= 10 {
                 log::warn!(
-                    "Trying to read-lock a segment is taking a long time. This could be a deadlock and may block new updates.",
+                    "Trying to read-lock a segment is taking a long time. This could be a deadlock and may block new updates. (waited: {:?}, attempt: {})",
+                    start.elapsed(),
+                    i + 1,
                 );
             }
         }
+
+        unreachable!("above loop is practically infinite");
     }
 
     /// Try to acquire write lock over random segment with increasing wait time.
@@ -993,7 +1072,7 @@ impl SegmentHolder {
         ids: &[PointIdType],
         mut point_operation: F,
         mut point_cow_operation: G,
-        hw_counter: &HardwareCounterCell,
+        max_segment_size_bytes: Option<NonZeroUsize>,
     ) -> OperationResult<AHashSet<PointIdType>>
     where
         F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
@@ -1004,13 +1083,12 @@ impl SegmentHolder {
             &mut Payload,
         ),
     {
-        // Choose random appendable segment from this
-        let appendable_segments = self.appendable_segments_ids();
+        let mut destination_cache: Option<Vec<SegmentId>> = None;
 
         let mut applied_points: AHashSet<PointIdType> = Default::default();
         let stopped = AtomicBool::new(false);
 
-        let _ = self.apply_points(ids, hw_counter, |point_id, idx, write_segment| {
+        let _ = self.apply_points(ids,  |point_id, idx, write_segment| {
             if let Some(point_version) = write_segment.point_version(point_id)
                 && point_version >= op_num
             {
@@ -1024,7 +1102,10 @@ impl SegmentHolder {
                 point_operation(point_id, write_segment)?
             } else {
                 self.aloha_random_write(
-                    &appendable_segments,
+                    self.cow_destination_candidates(
+                        &mut destination_cache,
+                        max_segment_size_bytes,
+                    ),
                     |appendable_idx, appendable_write_segment| {
                         // If we are moving point from one segment to another,
                         // we must guarantee, that data in new segment will be persisted before
@@ -1048,12 +1129,8 @@ impl SegmentHolder {
                         let mut record = write_segment
                             .retrieve_raw(
                                 &[point_id],
-                                &WithPayload {
-                                    enable: true,
-                                    payload_selector: None,
-                                },
                                 &WithVector::Bool(true),
-                                hw_counter,
+
                                 &stopped,
                                 DeferredBehavior::WithDeferred,
                             )?
@@ -1063,7 +1140,14 @@ impl SegmentHolder {
                             })?;
 
                         let mut raw_vectors = record.vectors.take().unwrap_or_default();
-                        let mut payload = record.payload.take().unwrap_or_default();
+                        // The `SetPayload` callback below merges into the parsed
+                        // payload, so a stored blob is decoded here.
+                        let mut payload = record
+                            .payload
+                            .as_ref()
+                            .map(RawPayload::decode)
+                            .transpose()?
+                            .unwrap_or_default();
                         let mut updated_vectors = NamedVectors::default();
 
                         point_cow_operation(
@@ -1114,12 +1198,12 @@ impl SegmentHolder {
                             &raw_vectors,
                             updated_vectors,
                             &payload,
-                            hw_counter,
+
                         )?;
 
                         // Keep the source of the CoW operation as the deferred point is invisible until indexing.
                         if !appendable_write_segment.point_is_deferred(point_id) {
-                            write_segment.delete_point(op_num, point_id, hw_counter)?;
+                            write_segment.delete_point(op_num, point_id)?;
                         }
 
                         Ok(true)
@@ -1239,12 +1323,11 @@ impl SegmentHolder {
         let (mut segment, token) =
             build_segment(segments_path, &config, deferred_internal_id, save_version)?;
 
-        // Internal operation.
-        let hw_counter = HardwareCounterCell::disposable();
+        let _scope = ambient::unmeasured_guard(reason("Internal operation"));
 
         let payload_schema_lock = payload_index_schema.read();
         for (key, schema) in payload_schema_lock.schema.iter() {
-            segment.create_field_index(0, key, Some(schema), &hw_counter)?;
+            segment.create_field_index(0, key, Some(schema))?;
         }
 
         Ok((LockedSegment::new(segment), token))
@@ -1315,12 +1398,12 @@ impl SegmentHolder {
                     let segment_arc = locked_segment.get();
                     let mut write_segment = segment_arc.write();
 
-                    let disposable_hw_counter = HardwareCounterCell::disposable();
+                    let _scope = ambient::unmeasured_guard(reason("Internal operation"));
 
                     for &point_id in &points {
                         if let Some(point_version) = write_segment.point_version(point_id) {
                             removed_points += 1;
-                            write_segment.delete_point(point_version, point_id, &disposable_hw_counter)?; // Internal operation
+                            write_segment.delete_point(point_version, point_id)?;
                         }
                     }
 

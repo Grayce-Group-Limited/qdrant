@@ -3,24 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-#[cfg(feature = "testing")]
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use atomic_refcell::AtomicRefCell;
 use crate::common::generic_consts::Sequential;
 use crate::common::storage_version::StorageVersion as _;
 use crate::common::universal_io::{MmapFile, MmapFs, UniversalReadFs};
+use fs_err as fs;
 use crate::sparse::SearchScratchPool;
 use crate::sparse::common::sparse_vector::SparseVector;
 use crate::sparse::index::inverted_index::inverted_index_ram::InvertedIndexRam;
 use crate::sparse::index::inverted_index::inverted_index_ram_builder::InvertedIndexBuilder;
 use crate::sparse::index::inverted_index::{InvertedIndex, InvertedIndexReadWrite};
-use atomic_refcell::AtomicRefCell;
-use fs_err as fs;
 
 use self::read_view::{SparseVectorIndexReadView, SparseVectorIndexReadViewEnum};
 use super::indices_tracker::IndicesTracker;
-use crate::segment::common::operation_error::{
-    OperationError, OperationResult, check_process_stopped,
-};
+use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
 use crate::segment::id_tracker::{IdTrackerEnum, IdTrackerRead};
 use crate::segment::index::sparse_index::sparse_index_config::SparseIndexConfig;
 use crate::segment::index::sparse_index::sparse_search_telemetry::SparseSearchesTelemetry;
@@ -155,7 +151,7 @@ fn build_ram_index(
             ram_index_builder.add(id, vector);
         }
         tick_progress();
-    });
+    })?;
     result?;
 
     Ok((ram_index_builder.build(), indices_tracker))
@@ -337,7 +333,7 @@ impl<TInvertedIndex: InvertedIndex> SparseVectorIndex<TInvertedIndex> {
         use crate::sparse::index::posting_list_common::PostingListIter as _;
 
         // For tests only
-        let hw_counter = HardwareCounterCell::disposable();
+        let _scope = crate::common::ambient::test_guard();
 
         let mut unique_record_ids = std::collections::HashSet::new();
         let arena = blink_alloc::Blink::new();
@@ -346,7 +342,7 @@ impl<TInvertedIndex: InvertedIndex> SparseVectorIndex<TInvertedIndex> {
             .iter()
             .filter_map(|dim_id| Some(((), self.indices_tracker.remap_index(*dim_id)?)));
         self.inverted_index
-            .get_batch(ids, &arena, &hw_counter, |(), posting_list_iter| {
+            .get_batch(ids, &arena, |(), posting_list_iter| {
                 for element in posting_list_iter.into_std_iter() {
                     unique_record_ids.insert(element.record_id);
                 }

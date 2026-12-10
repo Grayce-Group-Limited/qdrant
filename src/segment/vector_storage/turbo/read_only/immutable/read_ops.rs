@@ -3,8 +3,7 @@ use std::borrow::Cow;
 use crate::common::bitvec::BitSlice;
 use crate::common::generic_consts::AccessPattern;
 use crate::common::types::{PointOffsetType, ScoreType};
-use crate::common::universal_io::{UniversalRead, UserData};
-use crate::quantization::EncodedStorage;
+use crate::common::universal_io::UserData;
 use crate::quantization::turboquant::EncodedQueryTQ;
 
 use super::ReadOnlyImmutableTurboVectorStorage;
@@ -13,10 +12,11 @@ use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::DenseVector;
 use crate::segment::types::{Distance, VectorStorageDatatype};
 use crate::segment::vector_storage::turbo::shared;
+use crate::segment::vector_storage::turbo::turbo_vectors::TurboVectorBlob;
 use crate::segment::vector_storage::vector_storage_base::VectorStorageRead;
 use crate::segment::vector_storage::{DenseTQVectorStorageRead, TurboScoring};
 
-impl<S: UniversalRead> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage<S> {
+impl<B: TurboVectorBlob> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage<B> {
     fn size_of_available_vectors_in_bytes(&self) -> usize {
         self.available_vector_count() * self.quantized_vector_size()
     }
@@ -26,11 +26,11 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage
     }
 
     fn datatype(&self) -> VectorStorageDatatype {
-        VectorStorageDatatype::Turbo4
+        shared::storage_datatype(&self.quantizer)
     }
 
-    fn is_on_disk(&self) -> bool {
-        self.storage.is_on_disk()
+    fn is_cold(&self) -> bool {
+        self.cold
     }
 
     fn total_vector_count(&self) -> usize {
@@ -49,7 +49,7 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage
         &self,
         keys: impl IntoIterator<Item = (U, PointOffsetType)>,
         mut callback: impl FnMut(U, PointOffsetType, CowVector<'_>),
-    ) {
+    ) -> OperationResult<()> {
         let (user_data, point_offsets): (Vec<U>, Vec<PointOffsetType>) = keys.into_iter().unzip();
 
         self.storage
@@ -57,7 +57,6 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage
                 let vector = shared::dequantize_vector(&self.quantizer, self.dim, bytes);
                 callback(user_data[idx], point_offsets[idx], vector);
             })
-            .expect("read TQ vectors");
     }
 
     fn get_vector_opt<P: AccessPattern>(&self, key: PointOffsetType) -> Option<CowVector<'_>> {
@@ -86,7 +85,7 @@ impl<S: UniversalRead> VectorStorageRead for ReadOnlyImmutableTurboVectorStorage
     }
 }
 
-impl<S: UniversalRead> DenseTQVectorStorageRead for ReadOnlyImmutableTurboVectorStorage<S> {
+impl<B: TurboVectorBlob> DenseTQVectorStorageRead for ReadOnlyImmutableTurboVectorStorage<B> {
     fn vector_dim(&self) -> usize {
         self.dim
     }
@@ -134,13 +133,23 @@ impl<S: UniversalRead> DenseTQVectorStorageRead for ReadOnlyImmutableTurboVector
     }
 }
 
-impl<S: UniversalRead> TurboScoring for ReadOnlyImmutableTurboVectorStorage<S> {
+impl<B: TurboVectorBlob> TurboScoring for ReadOnlyImmutableTurboVectorStorage<B> {
     fn preprocess_query(&self, query: DenseVector) -> EncodedQueryTQ {
         shared::preprocess_query(&self.quantizer, self.distance, query)
     }
 
     fn score_query_bytes(&self, query: &EncodedQueryTQ, bytes: &[u8]) -> ScoreType {
         shared::score_query_bytes(&self.quantizer, self.distance, query, bytes)
+    }
+
+    fn score_query_batch(
+        &self,
+        query: &EncodedQueryTQ,
+        ids: &[PointOffsetType],
+        scores: &mut [ScoreType],
+    ) -> OperationResult<()> {
+        self.storage
+            .score_query_batch(&self.quantizer, self.distance, query, ids, scores)
     }
 
     fn score_internal_encoded(

@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::common::types::DeferredBehavior;
+use parking_lot::{RwLock, RwLockReadGuard};
 use crate::segment::common::check_stopped;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::entry::ReadSegmentEntry;
 use crate::segment::types::PointIdType;
-use parking_lot::{RwLock, RwLockReadGuard};
 
 use crate::shard::locked_segment::LockedSegment;
 use crate::shard::segment_holder::SegmentHolder;
@@ -27,11 +27,9 @@ impl SegmentHolder {
         let mut read_points = 0;
         for segment in segments {
             let read_segment = segment.read();
-            let segment_point_ids: Vec<PointIdType> = ids
-                .iter()
-                .copied()
-                .filter(|id| read_segment.has_point(*id, deferred_behavior))
-                .collect();
+            let held = read_segment.has_points(ids, deferred_behavior)?;
+            let segment_point_ids: Vec<PointIdType> =
+                ids.iter().copied().filter(|id| held.contains(id)).collect();
             check_stopped(is_stopped)?;
             if !segment_point_ids.is_empty() {
                 read_points += f(&segment_point_ids, &read_segment)?;

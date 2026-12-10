@@ -1,6 +1,3 @@
-// Modified from published qdrant-edge 0.8.0 by porting upstream fix
-// bbd54cf6f01fddbf63c779d682391ab8a6e885cf. See provenance/README.md.
-
 use std::cell::Cell;
 use std::iter::Copied;
 use std::num::NonZeroU32;
@@ -288,6 +285,7 @@ impl Item {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::ambient;
     use crate::common::fixed_length_priority_queue::FixedLengthPriorityQueue;
     use itertools::Itertools as _;
     use rand::SeedableRng as _;
@@ -321,7 +319,7 @@ mod tests {
         for i in 0..NUM_VECTORS {
             candidates.push(ScoredPointOffset {
                 idx: i as PointOffsetType,
-                score: scorer.score_point(i as PointOffsetType),
+                score: scorer.score_point(i as PointOffsetType).unwrap(),
             });
         }
 
@@ -490,6 +488,7 @@ mod tests {
         for _ in 0..1000 {
             let vector_holder =
                 TestRawScorerProducer::new(DIM, Distance::Euclid, NUM_VECTORS, false, &mut rng);
+            let _scope = ambient::test_guard();
             let scorer = vector_holder.scorer(random_vector(&mut rng, DIM));
 
             let mut candidate_indices: Vec<_> = (0..NUM_VECTORS as u32).collect();

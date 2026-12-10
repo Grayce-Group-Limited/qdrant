@@ -4,7 +4,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::iter;
 
 use crate::blobstore::Blob;
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::types::PointOffsetType;
 use roaring::RoaringBitmap;
 
@@ -18,9 +17,8 @@ use crate::segment::index::payload_config::StorageType;
 /// Both wrappers add a different backing storage (`Blobstore` vs
 /// `BlobstoreReader`); the in-memory layout that serves every
 /// [`MapIndexRead`] method is the same, so it lives here once.
-pub(in crate::segment::index::field_index::map_index) struct InMemoryMapIndex<
-    N: MapIndexKey + ?Sized,
-> where
+pub(in crate::segment::index::field_index::map_index) struct InMemoryMapIndex<N: MapIndexKey + ?Sized>
+where
     Vec<<N as MapIndexKey>::Owned>: Blob + Send + Sync,
 {
     pub(in crate::segment::index::field_index::map_index) map:
@@ -125,7 +123,6 @@ where
     fn check_values_any(
         &self,
         idx: PointOffsetType,
-        _hw_counter: &HardwareCounterCell,
         check_fn: impl Fn(&N) -> bool,
     ) -> OperationResult<bool> {
         Ok(self
@@ -135,11 +132,7 @@ where
             .unwrap_or(false))
     }
 
-    fn get_values(
-        &'a self,
-        idx: PointOffsetType,
-        _hw_counter: &HardwareCounterCell,
-    ) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
+    fn get_values(&'a self, idx: PointOffsetType) -> Option<impl Iterator<Item = Cow<'a, N>> + 'a> {
         Some(
             self.point_to_values
                 .get(idx as usize)?
@@ -164,11 +157,11 @@ where
         self.map.len()
     }
 
-    fn get_count_for_value(&self, value: &N, _hw_counter: &HardwareCounterCell) -> Option<usize> {
+    fn get_count_for_value(&self, value: &N) -> Option<usize> {
         self.map.get(value).map(|p| p.len() as usize)
     }
 
-    fn get_iterator(&self, value: &N, _hw_counter: &HardwareCounterCell) -> IdIter<'_> {
+    fn get_iterator(&self, value: &N) -> IdIter<'_> {
         self.map
             .get(value)
             .map(|ids| Box::new(ids.iter()) as IdIter)
@@ -195,7 +188,6 @@ where
 
     fn for_each_value_map(
         &self,
-        _hw_counter: &HardwareCounterCell,
         mut f: impl FnMut(&N, &mut dyn Iterator<Item = PointOffsetType>) -> OperationResult<()>,
     ) -> OperationResult<()> {
         self.map

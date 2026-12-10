@@ -1,17 +1,17 @@
 mod dispatch;
 mod search;
 
+use crate::common::universal_io::UniversalRead;
+
 use super::telemetry::HNSWSearchesTelemetry;
 use crate::segment::id_tracker::{IdTrackerEnum, IdTrackerRead};
 use crate::segment::index::PayloadIndexRead;
 use crate::segment::index::field_index::FieldIndex;
 use crate::segment::index::hnsw_index::config::HnswGraphConfig;
-use crate::segment::index::hnsw_index::graph_layers::GraphLayers;
+use crate::segment::index::hnsw_index::graph::{HnswGraph, HnswLinksStorage};
 use crate::segment::index::struct_payload_index::StructPayloadIndexReadView;
 use crate::segment::payload_storage::payload_storage_enum::PayloadStorageEnum;
-use crate::segment::vector_storage::quantized::quantized_vectors::{
-    QuantizedVectors, QuantizedVectorsRead,
-};
+use crate::segment::vector_storage::quantized::quantized_vectors::{QuantizedVectors, QuantizedVectorsRead};
 use crate::segment::vector_storage::{VectorStorageEnum, VectorStorageRead};
 
 /// Read-only view over an HNSW index.
@@ -25,13 +25,14 @@ pub struct HNSWIndexReadView<
     V: VectorStorageRead,
     Q: QuantizedVectorsRead,
     P: PayloadIndexRead,
+    S: UniversalRead,
 > {
     pub(crate) id_tracker: &'a I,
     pub(crate) vector_storage: &'a V,
     pub(crate) quantized_vectors: Option<&'a Q>,
     pub(crate) payload_index: P,
     pub(crate) config: &'a HnswGraphConfig,
-    pub(crate) graph: &'a GraphLayers,
+    pub(crate) graph: &'a HnswGraph<S>,
     pub(crate) searches_telemetry: &'a HNSWSearchesTelemetry,
 }
 
@@ -51,4 +52,5 @@ pub(crate) type HNSWIndexReadViewEnum<'a> = HNSWIndexReadView<
         VectorStorageEnum,
         FieldIndex,
     >,
+    HnswLinksStorage,
 >;

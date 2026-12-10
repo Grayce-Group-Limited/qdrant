@@ -1,4 +1,3 @@
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalRead;
 use serde_json::Value;
@@ -32,10 +31,9 @@ mod read_ops;
 /// [1]: super::GeoIndex
 /// [2]: super::mutable_geo_index::MutableGeoIndex
 /// [3]: super::immutable_geo_index::ImmutableGeoIndex
-/// [4]: super::mmap_geo_index::OnDiskGeoIndex
+/// [4]: super::on_disk_geo_index::OnDiskGeoIndex
 /// [5]: super::GeoIndex::new_gridstore
 /// [6]: super::GeoIndex::new_mmap
-#[allow(clippy::large_enum_variant)]
 pub enum ReadOnlyGeoIndex<S: UniversalRead> {
     /// Loads into RAM from appendable Gridstore storage format.
     Appendable(ReadOnlyAppendableGeoIndex<S>),
@@ -48,10 +46,7 @@ pub enum ReadOnlyGeoIndex<S: UniversalRead> {
 impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
     /// Produce a closure that maps a point id to its indexed geo values as
     /// JSON `Value`s. Mirrors `GeoIndex::value_retriever`.
-    pub fn value_retriever<'a>(
-        &'a self,
-        _hw_counter: &'a HardwareCounterCell,
-    ) -> VariableRetrieverFn<'a> {
+    pub fn value_retriever<'a>(&'a self) -> VariableRetrieverFn<'a> {
         Box::new(move |point_id: PointOffsetType| -> MultiValue<Value> {
             GeoIndexRead::get_values(self, point_id)
                 .into_iter()
@@ -86,8 +81,10 @@ impl<S: UniversalRead> ReadOnlyGeoIndex<S> {
 
 #[cfg(test)]
 mod tests {
-    use crate::common::counter::hardware_counter::HardwareCounterCell;
-    use crate::common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFileOps};
+    use crate::common::ambient;
+    use crate::common::bitvec::BitSlice;
+    use crate::common::types::PointOffsetType;
+    use crate::common::universal_io::{MmapFile, ReadOnly, UniversalRead, UniversalReadFs};
     use tempfile::TempDir;
 
     use super::super::GeoIndexRead;
@@ -103,17 +100,17 @@ mod tests {
     #[test]
     fn parent_open_gridstore_round_trip() {
         let dir = TempDir::with_prefix("ro_geo_parent_gridstore").unwrap();
-        let hw_counter = HardwareCounterCell::new();
+        let _scope = ambient::test_guard();
 
         {
             let mut mutable = MutableGeoIndex::open(dir.path().to_path_buf(), true)
                 .unwrap()
                 .unwrap();
             mutable
-                .add_many_geo_points(0, vec![GeoPoint::new_unchecked(13.41, 52.52)], &hw_counter)
+                .add_many_geo_points(0, vec![GeoPoint::new_unchecked(13.41, 52.52)])
                 .unwrap();
             mutable
-                .add_many_geo_points(1, vec![GeoPoint::new_unchecked(2.35, 48.85)], &hw_counter)
+                .add_many_geo_points(1, vec![GeoPoint::new_unchecked(2.35, 48.85)])
                 .unwrap();
             mutable
                 .add_many_geo_points(
@@ -122,7 +119,6 @@ mod tests {
                         GeoPoint::new_unchecked(1.0, 1.0),
                         GeoPoint::new_unchecked(2.0, 2.0),
                     ],
-                    &hw_counter,
                 )
                 .unwrap();
             mutable.flusher()().unwrap();
@@ -130,10 +126,14 @@ mod tests {
 
         type RoFs = <ReadOnly<MmapFile> as UniversalRead>::Fs;
         let fs = RoFs::from_context(Default::default()).unwrap();
-        let index: ReadOnlyGeoIndex<ReadOnly<MmapFile>> =
-            ReadOnlyGeoIndex::open_appendable(&fs, dir.path().to_path_buf())
-                .unwrap()
-                .unwrap();
+        let index: ReadOnlyGeoIndex<ReadOnly<MmapFile>> = ReadOnlyGeoIndex::open_appendable(
+            &fs,
+            dir.path().to_path_buf(),
+            PointOffsetType::MAX,
+            BitSlice::empty(),
+        )
+        .unwrap()
+        .unwrap();
 
         // Dispatcher wraps the leaf into the right variant.
         assert!(matches!(index, ReadOnlyGeoIndex::Appendable(_)));

@@ -4,9 +4,9 @@ mod read_ops;
 use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 
-use crate::common::counter::hardware_counter::HardwareCounterCell;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::PointOffsetType;
+use crate::common::universal_io::{CachedReadFs, PreloadFuture, UniversalReadFs};
 
 pub(crate) use crate::segment::common::live_reload::LiveReload;
 use crate::segment::common::operation_error::OperationResult;
@@ -17,6 +17,7 @@ use crate::segment::index::field_index::full_text_index::read_only::ReadOnlyFull
 use crate::segment::index::field_index::geo_index::{GeoIndexRead, ReadOnlyGeoIndex};
 use crate::segment::index::field_index::map_index::read_only::ReadOnlyMapIndex;
 use crate::segment::index::field_index::map_index::read_ops::MapIndexRead;
+use crate::segment::index::field_index::nested_index::{NestedFieldIndex, ReadOnlyElementMap};
 use crate::segment::index::field_index::null_index::{NullIndexRead, ReadOnlyNullIndex};
 use crate::segment::index::field_index::numeric_index::{NumericIndexRead, ReadOnlyNumericIndex};
 use crate::segment::index::payload_config::{
@@ -38,7 +39,13 @@ pub enum ReadOnlyFieldIndex<S: UniversalReadExt> {
     UuidIndex(ReadOnlyNumericIndex<UuidIntType, UuidPayloadType, S>),
     UuidMapIndex(ReadOnlyMapIndex<UuidIntType, S>),
     NullIndex(ReadOnlyNullIndex<S>),
+    /// Index of the elements of a nested array, see [`NestedFieldIndex`]
+    Nested(Box<ReadOnlyNestedFieldIndex<S>>),
 }
+
+/// Per-element index of a read-only segment.
+pub type ReadOnlyNestedFieldIndex<S> =
+    NestedFieldIndex<ReadOnlyFieldIndex<S>, ReadOnlyElementMap<S>>;
 
 /// Mirrors [`impl Debug for FieldIndex`][1] one-for-one: each arm prints
 /// the variant's discriminant. No payload is rendered (matches the
@@ -59,6 +66,7 @@ impl<S: UniversalReadExt> Debug for ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidIndex(_) => write!(f, "UuidIndex"),
             ReadOnlyFieldIndex::UuidMapIndex(_) => write!(f, "UuidMapIndex"),
             ReadOnlyFieldIndex::NullIndex(_) => write!(f, "NullIndex"),
+            ReadOnlyFieldIndex::Nested(index) => write!(f, "Nested({:?})", index.inner()),
         }
     }
 }
@@ -73,63 +81,45 @@ impl<S: UniversalReadExt> Debug for ReadOnlyFieldIndex<S> {
 /// Mirrored here:
 /// - [`Self::files`] / [`Self::immutable_files`] — file enumeration for
 ///   cache management.
-/// - [`Self::is_on_disk`] / [`Self::ram_usage_bytes`] — telemetry /
+/// - [`Self::is_cold`] / [`Self::ram_usage_bytes`] — telemetry /
 ///   placement queries.
 /// - [`Self::populate`] / [`Self::clear_cache`] — OS page-cache control.
 /// - [`Self::get_full_index_type`] / [`Self::get_mutability_type`] /
 ///   [`Self::get_storage_type`] — payload-config round-tripping.
 ///
-/// The `todo!` arms are intentional placeholders, not soft failures — they
-/// panic if hit at runtime so the missing wiring surfaces immediately rather
-/// than degrading silently.
-///
 /// [1]: crate::index::field_index::FieldIndex
 impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
     pub fn files(&self) -> Vec<PathBuf> {
         match self {
-            ReadOnlyFieldIndex::IntMapIndex(_)
-            | ReadOnlyFieldIndex::KeywordIndex(_)
-            | ReadOnlyFieldIndex::UuidMapIndex(_) => {
-                todo!("follow-up: forward `files` through `ReadOnlyMapIndex`")
-            }
-            ReadOnlyFieldIndex::IntIndex(_)
-            | ReadOnlyFieldIndex::DatetimeIndex(_)
-            | ReadOnlyFieldIndex::FloatIndex(_)
-            | ReadOnlyFieldIndex::UuidIndex(_) => {
-                todo!("follow-up: forward `files` through `ReadOnlyNumericIndex`")
-            }
-            ReadOnlyFieldIndex::FullTextIndex(_) => {
-                todo!("follow-up: forward `files` through `ReadOnlyFullTextIndex`")
-            }
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.files(),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.files(),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.files(),
+            ReadOnlyFieldIndex::IntIndex(index) => index.files(),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.files(),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.files(),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.files(),
+            ReadOnlyFieldIndex::FullTextIndex(index) => index.files(),
             ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::files(index),
             ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::files(index),
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::files(index),
+            ReadOnlyFieldIndex::Nested(index) => index.files(),
         }
     }
 
     pub fn immutable_files(&self) -> Vec<PathBuf> {
         match self {
-            ReadOnlyFieldIndex::IntMapIndex(_)
-            | ReadOnlyFieldIndex::KeywordIndex(_)
-            | ReadOnlyFieldIndex::UuidMapIndex(_) => {
-                todo!("follow-up: forward `immutable_files` through `ReadOnlyMapIndex`")
-            }
-            ReadOnlyFieldIndex::IntIndex(_)
-            | ReadOnlyFieldIndex::DatetimeIndex(_)
-            | ReadOnlyFieldIndex::FloatIndex(_)
-            | ReadOnlyFieldIndex::UuidIndex(_) => {
-                todo!("follow-up: forward `immutable_files` through `ReadOnlyNumericIndex`")
-            }
-            ReadOnlyFieldIndex::FullTextIndex(_) => {
-                todo!("follow-up: forward `immutable_files` through `ReadOnlyFullTextIndex`")
-            }
-            ReadOnlyFieldIndex::BoolIndex(_) => {
-                todo!("follow-up: add `immutable_files` to `BoolIndexRead`")
-            }
-            ReadOnlyFieldIndex::NullIndex(_) => {
-                todo!("follow-up: add `immutable_files` to `NullIndexRead`")
-            }
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::IntIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::FullTextIndex(index) => index.immutable_files(),
+            ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::immutable_files(index),
+            ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::immutable_files(index),
             ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::immutable_files(index),
+            ReadOnlyFieldIndex::Nested(index) => index.immutable_files(),
         }
     }
 
@@ -146,72 +136,60 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidIndex(index) => NumericIndexRead::ram_usage_bytes(index),
             ReadOnlyFieldIndex::UuidMapIndex(index) => MapIndexRead::ram_usage_bytes(index),
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::ram_usage_bytes(index),
+            ReadOnlyFieldIndex::Nested(index) => index.ram_usage_bytes(),
         }
     }
 
-    pub fn is_on_disk(&self) -> bool {
+    pub fn is_cold(&self) -> bool {
         match self {
-            ReadOnlyFieldIndex::IntMapIndex(_)
-            | ReadOnlyFieldIndex::KeywordIndex(_)
-            | ReadOnlyFieldIndex::UuidMapIndex(_) => {
-                todo!("follow-up: forward `is_on_disk` through `ReadOnlyMapIndex`")
-            }
-            ReadOnlyFieldIndex::IntIndex(_)
-            | ReadOnlyFieldIndex::DatetimeIndex(_)
-            | ReadOnlyFieldIndex::FloatIndex(_)
-            | ReadOnlyFieldIndex::UuidIndex(_) => {
-                todo!("follow-up: forward `is_on_disk` through `ReadOnlyNumericIndex`")
-            }
-            ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::is_on_disk(index),
-            ReadOnlyFieldIndex::FullTextIndex(index) => FullTextIndexRead::is_on_disk(index),
-            ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::is_on_disk(index),
-            ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::is_on_disk(index),
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::IntIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.is_cold(),
+            ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::is_cold(index),
+            ReadOnlyFieldIndex::FullTextIndex(index) => FullTextIndexRead::is_cold(index),
+            ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::is_cold(index),
+            ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::is_cold(index),
+            ReadOnlyFieldIndex::Nested(index) => index.is_cold(),
         }
     }
 
     /// Populate all pages in the mmap. Block until all pages are populated.
     pub fn populate(&self) -> OperationResult<()> {
         match self {
-            ReadOnlyFieldIndex::IntMapIndex(_)
-            | ReadOnlyFieldIndex::KeywordIndex(_)
-            | ReadOnlyFieldIndex::UuidMapIndex(_) => {
-                todo!("follow-up: forward `populate` through `ReadOnlyMapIndex`")
-            }
-            ReadOnlyFieldIndex::IntIndex(_)
-            | ReadOnlyFieldIndex::DatetimeIndex(_)
-            | ReadOnlyFieldIndex::FloatIndex(_)
-            | ReadOnlyFieldIndex::UuidIndex(_) => {
-                todo!("follow-up: forward `populate` through `ReadOnlyNumericIndex`")
-            }
-            ReadOnlyFieldIndex::FullTextIndex(_) => {
-                todo!("follow-up: forward `populate` through `ReadOnlyFullTextIndex`")
-            }
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::IntIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.populate(),
+            ReadOnlyFieldIndex::FullTextIndex(index) => index.populate(),
             ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::populate(index),
             ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::populate(index),
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::populate(index),
+            ReadOnlyFieldIndex::Nested(index) => index.populate(),
         }
     }
 
     /// Drop disk cache.
     pub fn clear_cache(&self) -> OperationResult<()> {
         match self {
-            ReadOnlyFieldIndex::IntMapIndex(_)
-            | ReadOnlyFieldIndex::KeywordIndex(_)
-            | ReadOnlyFieldIndex::UuidMapIndex(_) => {
-                todo!("follow-up: forward `clear_cache` through `ReadOnlyMapIndex`")
-            }
-            ReadOnlyFieldIndex::IntIndex(_)
-            | ReadOnlyFieldIndex::DatetimeIndex(_)
-            | ReadOnlyFieldIndex::FloatIndex(_)
-            | ReadOnlyFieldIndex::UuidIndex(_) => {
-                todo!("follow-up: forward `clear_cache` through `ReadOnlyNumericIndex`")
-            }
-            ReadOnlyFieldIndex::FullTextIndex(_) => {
-                todo!("follow-up: forward `clear_cache` through `ReadOnlyFullTextIndex`")
-            }
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::IntIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.clear_cache(),
+            ReadOnlyFieldIndex::FullTextIndex(index) => index.clear_cache(),
             ReadOnlyFieldIndex::GeoIndex(index) => GeoIndexRead::clear_cache(index),
             ReadOnlyFieldIndex::BoolIndex(index) => BoolIndexRead::clear_cache(index),
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::clear_cache(index),
+            ReadOnlyFieldIndex::Nested(index) => index.clear_cache(),
         }
     }
 
@@ -231,6 +209,8 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidIndex(_) => PayloadIndexType::UuidIndex,
             ReadOnlyFieldIndex::UuidMapIndex(_) => PayloadIndexType::UuidMapIndex,
             ReadOnlyFieldIndex::NullIndex(_) => PayloadIndexType::NullIndex,
+            // Persisted as the inner type, the schema says the index is per element
+            ReadOnlyFieldIndex::Nested(index) => return index.get_full_index_type(),
         };
         FullPayloadIndexType {
             index_type,
@@ -252,6 +232,7 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidIndex(index) => index.get_mutability_type(),
             ReadOnlyFieldIndex::UuidMapIndex(index) => index.get_mutability_type(),
             ReadOnlyFieldIndex::NullIndex(index) => index.get_mutability_type(),
+            ReadOnlyFieldIndex::Nested(index) => index.get_full_index_type().mutability,
         }
     }
 
@@ -268,54 +249,75 @@ impl<S: UniversalReadExt> ReadOnlyFieldIndex<S> {
             ReadOnlyFieldIndex::UuidIndex(index) => NumericIndexRead::storage_type(index),
             ReadOnlyFieldIndex::UuidMapIndex(index) => MapIndexRead::storage_type(index),
             ReadOnlyFieldIndex::NullIndex(index) => NullIndexRead::get_storage_type(index),
+            ReadOnlyFieldIndex::Nested(index) => index.get_full_index_type().storage_type,
         }
     }
 }
 
 impl<S: UniversalReadExt> LiveReload for ReadOnlyFieldIndex<S> {
-    type Fs = S::Fs;
+    type File = S;
 
-    fn live_reload(
+    fn live_preload<Fs: CachedReadFs<File = S>>(
+        &self,
+        fs: &Fs,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        match self {
+            ReadOnlyFieldIndex::IntIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::DatetimeIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::IntMapIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::KeywordIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::FloatIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::GeoIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::FullTextIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::BoolIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::UuidIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::UuidMapIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::NullIndex(index) => index.live_preload(fs),
+            ReadOnlyFieldIndex::Nested(index) => index.live_preload(fs),
+        }
+    }
+
+    fn live_reload<Fs: UniversalReadFs<File = S>>(
         &mut self,
-        fs: &S::Fs,
+        fs: &Fs,
         deleted_points: &SortedSlice<'_, PointOffsetType>,
         new_points: &SortedSlice<'_, PointOffsetType>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         match self {
             ReadOnlyFieldIndex::IntIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::DatetimeIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::IntMapIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::KeywordIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::FloatIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::GeoIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::FullTextIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::BoolIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::UuidIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::UuidMapIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
             ReadOnlyFieldIndex::NullIndex(index) => {
-                index.live_reload(fs, deleted_points, new_points, hw_counter)
+                index.live_reload(fs, deleted_points, new_points)
             }
+            ReadOnlyFieldIndex::Nested(index) => index.live_reload(fs, deleted_points, new_points),
         }
     }
 }

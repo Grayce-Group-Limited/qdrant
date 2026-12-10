@@ -5,15 +5,15 @@
 pub mod aggregator;
 mod driver;
 
+use ahash::AHashMap;
+use fnv::FnvBuildHasher;
+use indexmap::IndexSet;
 use crate::segment::data_types::groups::GroupId;
 use crate::segment::json_path::JsonPath;
 use crate::segment::types::{
     AnyVariants, Condition, FieldCondition, Filter, Match, PointIdType, ScoredPoint,
     WithPayloadInterface,
 };
-use ahash::AHashMap;
-use fnv::FnvBuildHasher;
-use indexmap::IndexSet;
 use serde_json::Value;
 
 pub use self::aggregator::GroupsAggregator;
@@ -46,7 +46,7 @@ impl Group {
 
 /// Make `group_by` field selector work with as `with_payload`.
 fn group_by_to_payload_selector(group_by: &JsonPath) -> WithPayloadInterface {
-    WithPayloadInterface::Fields(vec![group_by.strip_wildcard_suffix()])
+    WithPayloadInterface::Fields(vec![group_by.wildcard_indices()])
 }
 
 /// Merge an extra filter into an optional existing one.

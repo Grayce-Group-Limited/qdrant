@@ -1,20 +1,20 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use rayon::ThreadPool;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::facets::FacetResponse;
 use crate::segment::types::{PointIdType, ScoredPoint};
 use crate::shard::retrieve::record_internal::RecordInternal;
-use rayon::ThreadPool;
 
 use super::{EdgeReadView, Group, ReadSegmentHandle, SearchMatrixResponse, ShardInfo};
 use crate::edge::EdgeConfig;
 use crate::edge::requests::{
-    CountRequest, FacetRequest, GroupRequest, QueryRequest, RetrieveRequest, ScrollRequest,
-    SearchMatrixRequest, SearchRequest,
+    CountRequest, FacetRequest, GroupRequest, QueryBatchRequest, QueryRequest, RetrieveRequest,
+    ScrollRequest, SearchMatrixRequest, SearchRequest,
 };
 
-mod sealed {
+pub(super) mod sealed {
     /// Empty marker supertrait of [`EdgeShardRead`](super::EdgeShardRead). Unnameable outside the
     /// crate, so downstream crates cannot implement `EdgeShardRead`; it carries no methods, so
     /// nothing internal becomes callable through it.
@@ -64,6 +64,15 @@ pub trait EdgeShardRead: sealed::Sealed {
 
     fn query(&self, request: QueryRequest) -> OperationResult<Vec<ScoredPoint>>;
 
+    /// Execute several [`QueryRequest`]s as one planned batch.
+    ///
+    /// Cheaper than running the same requests one by one: the batch is planned as a whole, so its
+    /// leaf searches share a single pass over the segments, and leaves that differ only in their
+    /// query vector are pushed down to each segment as one multi-vector search.
+    ///
+    /// Returns one result list per request, in request order.
+    fn query_batch(&self, request: QueryBatchRequest) -> OperationResult<Vec<Vec<ScoredPoint>>>;
+
     fn scroll(
         &self,
         request: ScrollRequest,
@@ -97,6 +106,11 @@ impl<T: ReadViewProvider + ?Sized> EdgeShardRead for T {
 
     fn query(&self, request: QueryRequest) -> OperationResult<Vec<ScoredPoint>> {
         view(self).query(request.into())
+    }
+
+    fn query_batch(&self, request: QueryBatchRequest) -> OperationResult<Vec<Vec<ScoredPoint>>> {
+        let QueryBatchRequest { queries } = request;
+        view(self).query_batch(queries.into_iter().map(Into::into).collect())
     }
 
     fn scroll(
@@ -138,7 +152,7 @@ impl<T: ReadViewProvider + ?Sized> EdgeShardRead for T {
 
 /// Build a one-shot read snapshot for a shard. Private so it is not part of the trait's surface —
 /// the snapshot is an implementation detail of the blanket [`EdgeShardRead`] impl.
-fn view<T: ReadViewProvider + ?Sized>(shard: &T) -> EdgeReadView<T::Handle> {
+pub(super) fn view<T: ReadViewProvider + ?Sized>(shard: &T) -> EdgeReadView<T::Handle> {
     EdgeReadView::new(
         shard.read_segments(),
         shard.config_snapshot(),

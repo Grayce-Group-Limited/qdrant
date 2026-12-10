@@ -1,18 +1,23 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::bitvec::BitSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{CachedReadFs, UniversalRead, UniversalReadFs};
+use crate::common::universal_io::{
+    CachedReadFs, Populate, PreloadFuture, UniversalRead, UniversalReadFs, UniversalReadFsAsync,
+};
+use strum::{EnumDiscriminants, EnumIter, IntoEnumIterator as _};
 
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::id_tracker::disk_id_tracker::ReadOnlyDiskIdTracker;
 use crate::segment::id_tracker::immutable_id_tracker::read_only::ReadOnlyImmutableIdTracker;
 use crate::segment::id_tracker::mutable_id_tracker::read_only::{
-    LiveReloadResult, ReadOnlyAppendableIdTracker,
+    LiveReloadResult, ReadOnlyAppendableIdTracker, TrackerProbe,
 };
 use crate::segment::id_tracker::{IdTrackerRead, PointMappingsRefEnum};
 use crate::segment::types::{PointIdType, SeqNumberType};
 
+#[derive(EnumDiscriminants)]
+#[strum_discriminants(name(ReadOnlyIdTrackerKind), derive(EnumIter))]
 pub enum ReadOnlyIdTrackerEnum<S: UniversalRead> {
     Appendable(ReadOnlyAppendableIdTracker<S>),
     Immutable(ReadOnlyImmutableIdTracker<S>),
@@ -22,63 +27,135 @@ pub enum ReadOnlyIdTrackerEnum<S: UniversalRead> {
 impl<S: UniversalRead> ReadOnlyIdTrackerEnum<S> {
     /// Schedule background prefetch for whichever id-tracker format is
     /// present, probing in the same order as [`Self::detect_and_load`].
-    pub fn preopen(fs: &impl CachedReadFs<File = S>, segment_path: &Path) -> OperationResult<()> {
-        if ReadOnlyDiskIdTracker::try_preopen(fs, segment_path)? {
+    /// `populate` applies to the disk-resident format only: the other formats
+    /// hold their per-point data in RAM regardless.
+    pub fn preopen(
+        fs: &impl CachedReadFs<File = S>,
+        segment_path: &Path,
+        populate: Populate,
+    ) -> OperationResult<()> {
+        if ReadOnlyDiskIdTracker::try_preopen(fs, segment_path, populate)? {
             return Ok(());
         }
         if ReadOnlyImmutableIdTracker::try_preopen(fs, segment_path)? {
             return Ok(());
         }
-        ReadOnlyAppendableIdTracker::preopen(fs, segment_path)
+        ReadOnlyAppendableIdTracker::preopen(fs, segment_path);
+        Ok(())
     }
 
     /// Detect the persisted id-tracker format and load it, by *attempting* each
-    /// format's open rather than probing file names one by one.
-    ///
-    /// This avoids the separate `exists` round-trips that a name-based detector
-    /// would issue — costly on object storage (S3/GCS/Azure), where each is a
-    /// remote request. Each candidate's open reads its own defining file, so a
-    /// not-found there simply means "not this format" and we fall through.
+    /// format's open.
     ///
     /// Order: disk-resident (the serverless/object-storage format) first, then
     /// the in-RAM immutable format, then the appendable/mutable format (whose
     /// open tolerates absent files, i.e. a fresh or empty segment).
-    ///
-    /// The attempts are sequential for now; they are independent and can be
-    /// issued concurrently later (the slow-path being remote opens).
-    /// `raw_fs` is the canonical backend for the appendable tracker, which
-    /// stores a filesystem handle to re-open the append-only files on later
-    /// reloads — a caching wrapper's snapshot would go stale.
+    /// `populate` applies to the disk-resident format only, see [`Self::preopen`].
     pub fn detect_and_load(
         fs: &impl UniversalReadFs<File = S>,
-        raw_fs: &S::Fs,
         segment_path: &Path,
         deferred_internal_id: Option<PointOffsetType>,
+        max_committed_offset: Option<PointOffsetType>,
+        populate: Populate,
     ) -> OperationResult<Self> {
-        if let Some(tracker) = ReadOnlyDiskIdTracker::try_open(fs, segment_path)? {
+        if let Some(tracker) = ReadOnlyDiskIdTracker::try_open(fs, segment_path, populate)? {
             return Ok(Self::DiskResident(tracker));
         }
         if let Some(tracker) = ReadOnlyImmutableIdTracker::try_open(fs, segment_path)? {
             return Ok(Self::Immutable(tracker));
         }
-        Ok(Self::Appendable(ReadOnlyAppendableIdTracker::open(
-            raw_fs,
+        Ok(Self::Appendable(ReadOnlyAppendableIdTracker::open_capped(
+            fs,
             segment_path,
             deferred_internal_id,
+            max_committed_offset,
         )?))
+    }
+
+    /// Files whose size bounds the committed points, across every format that
+    /// has one. Probe them before taking the listing snapshot.
+    pub fn commit_mark_paths(segment_path: &Path) -> Vec<PathBuf> {
+        ReadOnlyIdTrackerKind::iter()
+            .filter_map(|kind| match kind {
+                ReadOnlyIdTrackerKind::Appendable => {
+                    ReadOnlyAppendableIdTracker::<S>::commit_mark_path(segment_path)
+                }
+                ReadOnlyIdTrackerKind::Immutable => {
+                    ReadOnlyImmutableIdTracker::<S>::commit_mark_path(segment_path)
+                }
+                ReadOnlyIdTrackerKind::DiskResident => {
+                    ReadOnlyDiskIdTracker::<S>::commit_mark_path(segment_path)
+                }
+            })
+            .collect()
+    }
+
+    /// Exclusive offset bound of committed points, from `fs`'s snapshot of the
+    /// [`commit_mark_paths`](Self::commit_mark_paths) files.
+    pub fn max_committed_offset(
+        fs: &impl CachedReadFs,
+        segment_path: &Path,
+    ) -> Option<PointOffsetType> {
+        ReadOnlyIdTrackerKind::iter().find_map(|kind| match kind {
+            ReadOnlyIdTrackerKind::Appendable => {
+                ReadOnlyAppendableIdTracker::<S>::max_committed_offset(fs, segment_path)
+            }
+            ReadOnlyIdTrackerKind::Immutable => {
+                ReadOnlyImmutableIdTracker::<S>::max_committed_offset(fs, segment_path)
+            }
+            ReadOnlyIdTrackerKind::DiskResident => {
+                ReadOnlyDiskIdTracker::<S>::max_committed_offset(fs, segment_path)
+            }
+        })
+    }
+
+    /// Measure how far the writer has committed, before the directory listing snapshot is taken.
+    pub async fn probe_committed<Fs: UniversalReadFsAsync<File = S>>(
+        &self,
+        inner_fs: &Fs,
+    ) -> OperationResult<TrackerProbe> {
+        match self {
+            Self::Appendable(id_tracker) => id_tracker.probe_committed(inner_fs).await,
+            Self::Immutable(_) | Self::DiskResident(_) => Ok(TrackerProbe::Unknown),
+        }
+    }
+
+    /// Stage post-LIST preloading on `CachedFs` (e.g. `reschedule_open` for `deleted.dat`).
+    pub fn live_preload(
+        &self,
+        fs: &impl CachedReadFs<File = S>,
+    ) -> OperationResult<Vec<PreloadFuture>> {
+        match self {
+            Self::Appendable(id_tracker) => id_tracker.live_preload(fs),
+            Self::Immutable(id_tracker) => id_tracker.live_preload(fs),
+            Self::DiskResident(id_tracker) => id_tracker.live_preload(fs),
+        }
     }
 
     /// Reload externally-applied changes, dispatching to the active variant.
     ///
     /// `fs` refreshes storages that mutate in place (the immutable and disk
-    /// trackers' deleted bitmaps) by opening fresh handles; the appendable
-    /// tracker keeps its own raw fs handle instead (see
-    /// [`Self::detect_and_load`]).
-    pub fn live_reload(&mut self, fs: &S::Fs) -> OperationResult<LiveReloadResult> {
+    /// trackers' deleted bitmaps) by opening fresh handles, and serves the
+    /// appendable tracker's lazy file opens.
+    pub fn live_reload<Fs: UniversalReadFs<File = S>>(
+        &mut self,
+        fs: &Fs,
+        max_committed_id: Option<PointOffsetType>,
+    ) -> OperationResult<LiveReloadResult> {
         match self {
-            Self::Appendable(id_tracker) => id_tracker.live_reload(),
+            Self::Appendable(id_tracker) => id_tracker.live_reload(fs, max_committed_id),
             Self::Immutable(id_tracker) => id_tracker.live_reload(fs),
             Self::DiskResident(id_tracker) => id_tracker.live_reload(fs),
+        }
+    }
+
+    /// Make the inserts reported by the last [`Self::live_reload`] visible to readers. Call once
+    /// every component has ingested them.
+    pub fn publish_staged(&mut self) {
+        match self {
+            Self::Appendable(id_tracker) => id_tracker.publish_staged(),
+            // Never report inserts
+            Self::Immutable(_) | Self::DiskResident(_) => {}
         }
     }
 }

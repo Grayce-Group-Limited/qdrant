@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
 use crate::blobstore::Blobstore;
-use crate::blobstore::config::{DEFAULT_REGION_SIZE_BLOCKS, GridstoreConfig, StorageConfig};
-use crate::common::counter::hardware_counter::HardwareCounterCell;
+use crate::blobstore::config::{CreateOptions, DEFAULT_REGION_SIZE_BLOCKS, StorageConfig};
+use crate::common::ambient;
+use crate::common::ambient::hw::HwMetric;
+use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFs, Populate};
 
@@ -12,16 +14,17 @@ use crate::segment::common::Flusher;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::types::{GeoPoint, RawGeoPoint};
 
-/// Default options for Gridstore storage
-const GRIDSTORE_OPTIONS: StorageConfig = StorageConfig::Mutable(GridstoreConfig {
-    // Scale page size down with block size, prevents overhead of first page when there's (almost) no values
-    page_size_bytes: size_of::<RawGeoPoint>() * DEFAULT_REGION_SIZE_BLOCKS * 32, // 4 to 8 MiB = block_size * region_blocks * regions,
-    // Size of geo point values in index
-    block_size_bytes: size_of::<RawGeoPoint>(),
-    region_size_blocks: DEFAULT_REGION_SIZE_BLOCKS,
-    // Compressing geo point values is unreasonable
-    compression: crate::blobstore::config::Compression::None,
-});
+/// Default options for the backing storage
+fn storage_options() -> StorageConfig {
+    crate::segment::common::blobstore_config::storage_config(CreateOptions {
+        // Scale page size down with block size, prevents overhead of first page when there's (almost) no values
+        page_size_bytes: size_of::<RawGeoPoint>() * DEFAULT_REGION_SIZE_BLOCKS * 32, // 4 to 8 MiB = block_size * region_blocks * regions,
+        // Size of geo point values in index
+        block_size_bytes: size_of::<RawGeoPoint>(),
+        // Compressing geo point values is unreasonable
+        compression: crate::blobstore::config::Compression::None,
+    })
+}
 
 impl MutableGeoIndex {
     /// Open and load mutable geo index from Gridstore storage
@@ -31,7 +34,7 @@ impl MutableGeoIndex {
     /// loaded.
     pub fn open(path: PathBuf, create_if_missing: bool) -> OperationResult<Option<Self>> {
         let store = if create_if_missing {
-            Blobstore::open_or_create(MmapFs, path, GRIDSTORE_OPTIONS, Populate::Blocking).map_err(
+            Blobstore::open_or_create(MmapFs, path, storage_options(), Populate::Blocking).map_err(
                 |err| {
                     OperationError::service_error(format!(
                         "failed to open mutable geo index on gridstore: {err}"
@@ -51,16 +54,15 @@ impl MutableGeoIndex {
 
         // Load in-memory index from Gridstore
         let mut in_memory_index = InMemoryGeoIndex::new();
-        let hw_counter = HardwareCounterCell::disposable();
-        let hw_counter_ref = hw_counter.ref_payload_index_io_write_counter();
+        let _scope = ambient::unmeasured_guard(reason("Internal operation"));
         store
             .iter::<_, OperationError>(
                 |idx, values: Vec<RawGeoPoint>| {
                     let geo_points = values.into_iter().map(GeoPoint::from).collect::<Vec<_>>();
-                    in_memory_index.add_many_geo_points(idx, geo_points, &hw_counter)?;
+                    in_memory_index.add_many_geo_points(idx, geo_points)?;
                     Ok(true)
                 },
-                hw_counter_ref,
+                HwMetric::PayloadIndexIoWrite,
             )
             .map_err(|err| {
                 OperationError::service_error(format!(
@@ -108,21 +110,19 @@ impl MutableGeoIndex {
         &mut self,
         idx: PointOffsetType,
         values: Vec<GeoPoint>,
-        hw_counter: &HardwareCounterCell,
     ) -> OperationResult<()> {
         // Update persisted storage
         if values.is_empty() {
-            // We cannot store empty value, then delete instead
-            self.storage.delete_value(idx)?;
+            // An empty value cannot be stored; drop whatever the slot holds
+            self.remove_point(idx)?;
         } else {
-            let hw_counter_ref = hw_counter.ref_payload_index_io_write_counter();
             let raw_values = values
                 .iter()
                 .cloned()
                 .map(RawGeoPoint::from)
                 .collect::<Vec<_>>();
             self.storage
-                .put_value(idx, &raw_values, hw_counter_ref)
+                .put_value(idx, &raw_values, HwMetric::PayloadIndexIoWrite)
                 .map_err(|err| {
                     OperationError::service_error(format!(
                         "failed to put value in mutable geo index gridstore: {err}"
@@ -130,15 +130,18 @@ impl MutableGeoIndex {
                 })?;
         }
 
-        self.in_memory_index
-            .add_many_geo_points(idx, values, hw_counter)
+        self.in_memory_index.add_many_geo_points(idx, values)
     }
 
     pub fn remove_point(&mut self, idx: PointOffsetType) -> OperationResult<()> {
-        // Update persisted storage
-        self.storage.delete_value(idx)?;
+        if !self.in_memory_index.remove_point(idx)? {
+            // The slot holds nothing, and there is nothing to delete in the
+            // storage either: the two are written in lockstep.
+            return Ok(());
+        }
 
-        self.in_memory_index.remove_point(idx)
+        self.storage.delete_value(idx)?;
+        Ok(())
     }
 
     pub fn into_in_memory_index(self) -> InMemoryGeoIndex {

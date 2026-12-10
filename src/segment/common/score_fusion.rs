@@ -1,7 +1,7 @@
 use std::iter;
 
-use crate::common::types::ScoreType;
 use ahash::AHashMap;
+use crate::common::types::ScoreType;
 use itertools::{Itertools, MinMaxResult};
 use ordered_float::OrderedFloat;
 
@@ -178,6 +178,7 @@ mod tests {
             vector: None,
             shard_key: None,
             order_value: None,
+            location: None,
         }
     }
 
