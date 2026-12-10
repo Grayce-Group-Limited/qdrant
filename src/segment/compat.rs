@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 #![allow(deprecated)]
 
 use std::collections::HashMap;
@@ -190,6 +193,7 @@ mod tests {
                                 r#type: Default::default(),
                                 quantile: Some(0.99),
                                 always_ram: Some(true),
+                                bounds: None,
                             },
                         })),
                         on_disk: None,
@@ -268,6 +272,7 @@ mod tests {
                                 r#type: Default::default(),
                                 quantile: Some(0.99),
                                 always_ram: Some(true),
+                                bounds: None,
                             },
                         })),
                         on_disk: None,
@@ -294,6 +299,7 @@ mod tests {
                     r#type: Default::default(),
                     quantile: Some(0.95),
                     always_ram: Some(true),
+                    bounds: None,
                 },
             })),
         };

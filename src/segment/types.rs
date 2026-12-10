@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 // Deprecated storage placement params (`on_disk`, `always_ram`, `on_disk_payload`) are still
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
@@ -981,6 +984,22 @@ pub struct ScalarQuantizationConfig {
     /// both are set. Default: follow the memory placement of the original vector storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
+    /// Explicit value range of the int8 codes. When set, every segment encodes with these bounds
+    /// and computes none: neither the `quantile` range nor the plain min/max range of a small
+    /// segment. A vector's codes, its correction and an encoded query then depend only on the
+    /// vector and the bounds, whatever else a segment holds. Values outside are clipped. When
+    /// absent, the range is computed per segment as before. Requires `lower < upper`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<ScalarQuantizationBounds>,
+}
+
+/// Explicit value range of scalar (int8) quantization codes: `lower` encodes to code 0 and
+/// `upper` to code 127.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub struct ScalarQuantizationBounds {
+    pub lower: f32,
+    pub upper: f32,
 }
 
 impl ScalarQuantizationConfig {
@@ -5069,6 +5088,7 @@ mod tests {
             quantile: None,
             always_ram: None,
             memory: None,
+            bounds: None,
         };
         // Unset: follow the original vector storage placement
         assert_eq!(scalar.memory_placement(), None);

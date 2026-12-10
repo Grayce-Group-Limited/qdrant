@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 //! End-to-end check that a segment opened read-only over the universal-IO
 //! filesystem answers queries identically to the mutable `load_segment`. Both
 //! read the exact same on-disk files, so vector search, filtered reads and
@@ -119,6 +122,7 @@ fn build_immutable_segment(
             quantile: None,
             always_ram: None,
             memory: None,
+            bounds: None,
         })
     });
     let target_config = SegmentConfig {

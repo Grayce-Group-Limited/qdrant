@@ -155,3 +155,20 @@ files: `src/segment/index/sparse_index/sparse_vector_index/read_view/idf.rs`,
 `src/segment/index/sparse_index/sparse_vector_index/read_only/mod.rs`,
 `src/segment/index/sparse_index/sparse_vector_index.rs`, `src/segment/index/read_only/mod.rs`,
 `src/segment/segment/read_only/live_reload.rs`.
+
+### 8. Explicit int8 bounds on the scalar quantization config (new for 0.9.0; consuming ADR 0170 decision 3)
+
+`ScalarQuantizationConfig` gets an optional `bounds: {lower, upper}` (`ScalarQuantizationBounds`, re-exported).
+When it is set, `EncodedVectorsU8::encode` encodes every vector of the segment with that range and computes none:
+neither the sampled quantile range nor the plain min/max range it uses when the quantile finds no interval (a segment
+of fewer than 127 vectors). A vector's codes, its per-vector correction and an encoded query then depend only on the
+vector and the two bounds, so the same vector has bit-identical codes and int8 score in every segment written with the
+same bounds, whatever else the segment holds. Values outside the range are clipped to codes 0 and 127. When the field
+is absent, encoding is unchanged, and the field is not serialized, so configs and segments written before the patch
+read and compare as before. The config-mismatch optimizer compares the whole config (`mismatch_requires_rebuild`), so
+a writer that opens a shard with other bounds re-quantizes it. There is no setter for a shard's quantization config;
+the consuming project passes the bounds in the config it creates or loads a writer with. `Hash` leaves the bounds out,
+as it leaves `quantile` out (floats); equal configs still hash equally. Changed files: `src/segment/types.rs`,
+`src/quantization/encoded_vectors_u8.rs`, `src/segment/vector_storage/quantized/quantized_vectors/scalar/create.rs`,
+`src/edge/reexports.rs`, and every struct literal of the config (`bounds: None`): `src/segment/compat.rs`,
+`src/segment/vector_storage/dense/dense_vector_storage.rs` and test-only files.

@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: encode takes optional explicit int8 bounds. See
+// provenance/README.md.
+
 use std::alloc::Layout;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -143,7 +146,10 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
 
     /// Encode vector data using scalar quantization.
     ///
-    /// Every vector of `orig_data` is encoded, but the value range (min/max or quantile) is
+    /// With explicit `bounds` (`lower`, `upper`), every vector is encoded with that value range
+    /// and no range is fitted: `quantile` and `keep` play no role.
+    ///
+    /// Without them, every vector of `orig_data` is encoded, but the value range (min/max or quantile) is
     /// fitted only on the vectors whose flag in `keep` is set. `keep` holds one flag per vector;
     /// clear the flags of vectors that are not real (e.g. the placeholders of deleted vectors).
     /// If no flag is set while `orig_data` is not empty, no vector is real, so no score matters,
@@ -155,6 +161,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         mut storage_builder: impl EncodedStorageBuilder<Storage = TStorage>,
         vector_parameters: &VectorParameters,
         quantile: Option<f32>,
+        bounds: Option<(f32, f32)>,
         method: ScalarQuantizationMethod,
         meta_path: Option<&Path>,
         stopped: &AtomicBool,
@@ -199,26 +206,31 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         }
 
         debug_assert!(validate_vector_parameters(orig_data.clone(), vector_parameters).is_ok());
-        let (calibration_data, calibration_count) = calibration_vectors(orig_data.clone(), keep);
-        let (alpha, offset) = if calibration_count == 0 {
-            (0.0, 0.0)
+        let (alpha, offset) = if let Some((lower, upper)) = bounds {
+            Self::alpha_offset_from_min_max(lower, upper)
         } else {
-            Self::find_alpha_offset_size_dim(calibration_data.clone())
-        };
-        let (alpha, offset) = if let Some(quantile) = quantile {
-            if let Some((min, max)) = find_quantile_interval(
-                calibration_data,
-                vector_parameters.dim,
-                calibration_count,
-                quantile,
-                stopped,
-            )? {
-                Self::alpha_offset_from_min_max(min, max)
+            let (calibration_data, calibration_count) =
+                calibration_vectors(orig_data.clone(), keep);
+            let (alpha, offset) = if calibration_count == 0 {
+                (0.0, 0.0)
+            } else {
+                Self::find_alpha_offset_size_dim(calibration_data.clone())
+            };
+            if let Some(quantile) = quantile {
+                if let Some((min, max)) = find_quantile_interval(
+                    calibration_data,
+                    vector_parameters.dim,
+                    calibration_count,
+                    quantile,
+                    stopped,
+                )? {
+                    Self::alpha_offset_from_min_max(min, max)
+                } else {
+                    (alpha, offset)
+                }
             } else {
                 (alpha, offset)
             }
-        } else {
-            (alpha, offset)
         };
 
         let multiplier = match vector_parameters.distance_type {

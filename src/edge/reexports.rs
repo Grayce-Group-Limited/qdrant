@@ -1,5 +1,6 @@
-// Modified from published qdrant-edge 0.9.0: expose existing feature initialization.
-// Original defaults and normalization are unchanged. See provenance/README.md.
+// Modified from published qdrant-edge 0.9.0: expose existing feature initialization (original
+// defaults and normalization are unchanged) and the explicit int8 bounds type. See
+// provenance/README.md.
 pub use crate::common::flags::{FeatureFlags, init_feature_flags};
 
 mod reexports_from_qdrant_crates {
@@ -39,10 +40,10 @@ mod reexports_from_qdrant_crates {
         MultiVectorConfig, Nested, NestedCondition, Payload, PayloadFieldSchema, PayloadIndexInfo,
         PayloadSchemaParams, PayloadSchemaType, PayloadSelector, PayloadSelectorExclude,
         PayloadSelectorInclude, ProductQuantizationConfig, QuantizationConfig,
-        QuantizationSearchParams, Range, RangeInterface, ScalarQuantizationConfig, ScalarType,
-        ScoredPoint, SearchParams, SegmentConfig, SegmentState, Slice, SliceCondition,
-        SparseVectorDataConfig, ValueVariants, ValuesCount, VectorDataConfig,
-        VectorStorageDatatype, WithPayloadInterface, WithVector,
+        QuantizationSearchParams, Range, RangeInterface, ScalarQuantizationBounds,
+        ScalarQuantizationConfig, ScalarType, ScoredPoint, SearchParams, SegmentConfig,
+        SegmentState, Slice, SliceCondition, SparseVectorDataConfig, ValueVariants, ValuesCount,
+        VectorDataConfig, VectorStorageDatatype, WithPayloadInterface, WithVector,
     };
     pub use crate::segment::vector_storage::query::{
         ContextPair, ContextQuery, DiscoverQuery, FeedbackItem,

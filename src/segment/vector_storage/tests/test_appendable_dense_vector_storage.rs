@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 // Deprecated storage placement params (`on_disk`, `always_ram`, `on_disk_payload`) are still
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
@@ -327,6 +330,7 @@ fn test_score_quantized_points(storage: &mut VectorStorageEnum) {
         r#type: Default::default(),
         quantile: None,
         always_ram: None,
+        bounds: None,
     }
     .into();
 

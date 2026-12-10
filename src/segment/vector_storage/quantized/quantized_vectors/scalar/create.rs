@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the explicit int8 bounds of the config reach the
+// encoder. See provenance/README.md.
+
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -52,6 +55,9 @@ impl QuantizedVectors {
                 storage_builder,
                 vector_parameters,
                 scalar_config.quantile,
+                scalar_config
+                    .bounds
+                    .map(|bounds| (bounds.lower, bounds.upper)),
                 encoding,
                 Some(meta_path.as_path()),
                 stopped,
@@ -69,6 +75,9 @@ impl QuantizedVectors {
                     storage_builder,
                     vector_parameters,
                     scalar_config.quantile,
+                    scalar_config
+                        .bounds
+                        .map(|bounds| (bounds.lower, bounds.upper)),
                     encoding,
                     Some(meta_path.as_path()),
                     stopped,
@@ -117,6 +126,9 @@ impl QuantizedVectors {
                 storage_builder,
                 vector_parameters,
                 scalar_config.quantile,
+                scalar_config
+                    .bounds
+                    .map(|bounds| (bounds.lower, bounds.upper)),
                 encoding,
                 Some(meta_path.as_path()),
                 stopped,
@@ -142,6 +154,9 @@ impl QuantizedVectors {
                 storage_builder,
                 vector_parameters,
                 scalar_config.quantile,
+                scalar_config
+                    .bounds
+                    .map(|bounds| (bounds.lower, bounds.upper)),
                 encoding,
                 Some(meta_path.as_path()),
                 stopped,

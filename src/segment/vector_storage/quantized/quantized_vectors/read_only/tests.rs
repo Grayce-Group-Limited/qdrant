@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 // Deprecated storage placement params (`on_disk`, `always_ram`, `on_disk_payload`) are still
 // handled here for backward compatibility with the new `memory` parameter
 #![allow(deprecated)]
@@ -58,6 +61,7 @@ fn scalar_config(always_ram: bool) -> QuantizationConfig {
         r#type: crate::segment::types::ScalarType::Int8,
         quantile: Some(0.99),
         always_ram: Some(always_ram),
+        bounds: None,
     }
     .into()
 }
@@ -70,6 +74,7 @@ fn scalar_cached_config() -> QuantizationConfig {
         r#type: crate::segment::types::ScalarType::Int8,
         quantile: Some(0.99),
         always_ram: None,
+        bounds: None,
     }
     .into()
 }

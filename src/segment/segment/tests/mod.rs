@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the scalar quantization config takes optional
+// explicit int8 bounds. See provenance/README.md.
+
 mod test_facets;
 mod test_immutable_payload_index_files;
 mod test_vector_name_ops;
@@ -1504,6 +1507,7 @@ fn quantization_case(case: &str) -> QuantizationConfig {
                 quantile,
                 always_ram: Some(true),
                 memory: None,
+                bounds: None,
             },
         })
     };
