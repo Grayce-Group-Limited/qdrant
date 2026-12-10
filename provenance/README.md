@@ -90,3 +90,11 @@ does not repeat its flush after `finish` starts. 0.9.0 puts the WAL behind `Upda
 (`wal_enabled: false`): such a shard has no worker, so its report holds `None`, `None` and an `Ok` current flush.
 Changed files: `src/edge/edge_shard/mod.rs`, `src/edge/edge_shard/update_log.rs`, `src/edge/mod.rs`,
 `src/shard/wal.rs`, `src/wal/mod.rs`, `src/wal/segment_creator.rs`.
+
+### 3. Declared `serverless` feature (new for 0.9.0)
+
+The published 0.9.0 sources compile `ReadOnlyEdgeShard` and the rest of `src/edge/read_only` (and the delete-only and
+update-only shards) only under `cfg(feature = "serverless")`, but the published manifest declares no such feature, so
+no consumer can reach the read-only follower. `Cargo.toml` gets `[features] serverless = []` with a notice; nothing
+else changes. The consuming project enables the feature. The other undeclared features the sources test for (`api`,
+`gpu`, `staging`, `testing`, `basic-tokenizer`) stay undeclared.

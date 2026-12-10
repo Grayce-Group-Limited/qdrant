@@ -518,3 +518,8 @@ default-features = false
 
 [target.'cfg(target_os = "linux")'.dependencies.thread-priority]
 version = "3.0.0"
+
+# Modified from published qdrant-edge 0.9.0: declare the `serverless` feature that the
+# published sources test for but the published manifest omits. See provenance/README.md.
+[features]
+serverless = []
