@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a query is remapped in the caller's term order.
+// See provenance/README.md.
+
 use std::path::{Path, PathBuf};
 
 use crate::common::fs::{atomic_save_json, read_json};
@@ -45,6 +48,31 @@ impl IndicesTracker {
 
     pub fn remap_index(&self, index: DimId) -> Option<DimOffset> {
         self.map.get(&index).copied()
+    }
+
+    /// Remaps a query vector to internal segment-specific indices, keeping the caller's term
+    /// order: unknown dimensions are dropped, and the rest are not sorted by their segment-local
+    /// ids, which depend on the order in which the segment met its terms. A search then sums a
+    /// point's term contributions in the caller's order in every segment, so segments of
+    /// different data give the same score bits for the same point.
+    pub fn remap_query(&self, vector: SparseVector) -> RemappedSparseVector {
+        let SparseVector {
+            mut indices,
+            mut values,
+        } = vector;
+
+        let mut write = 0;
+        for read in 0..indices.len() {
+            if let Some(remapped_index) = self.remap_index(indices[read]) {
+                indices[write] = remapped_index;
+                values[write] = values[read];
+                write += 1;
+            }
+        }
+        indices.truncate(write);
+        values.truncate(write);
+
+        RemappedSparseVector { indices, values }
     }
 
     /// Remap a sparse vector to internal segment-specific indices.

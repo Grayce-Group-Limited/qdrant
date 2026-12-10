@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: a search remaps its query in the caller's term
+// order. See provenance/README.md.
+
 use crate::common::condition_checker::ConditionChecker;
 use crate::common::types::{DeferredBehavior, PointOffsetType, ScoredPointOffset, TelemetryDetail};
 use crate::sparse::common::sparse_vector::SparseVector;
@@ -176,7 +179,7 @@ where
         .filter(|&idx| not_deleted.check_infallible(idx))
         .collect_vec();
 
-        let sparse_vector = self.indices_tracker.remap_vector(sparse_vector.clone());
+        let sparse_vector = self.indices_tracker.remap_query(sparse_vector.clone());
         let mut scratch = self.search_scratch_pool.get();
         let mut search_context = SearchContext::new(
             sparse_vector,
@@ -208,7 +211,7 @@ where
 
         let is_stopped = vector_query_context.is_stopped();
 
-        let sparse_vector = self.indices_tracker.remap_vector(sparse_vector.clone());
+        let sparse_vector = self.indices_tracker.remap_query(sparse_vector.clone());
         let mut scratch = self.search_scratch_pool.get();
         let mut search_context = SearchContext::new(
             sparse_vector,

@@ -174,6 +174,25 @@ as it leaves `quantile` out (floats); equal configs still hash equally. Changed 
 `src/segment/vector_storage/dense/dense_vector_storage.rs` and test-only files. A test checks the identity (section
 "Tests of the local patches").
 
+### 9. Lexical scores in the query's term order, and public BM25 term ids (new for 0.9.0; consuming ADR 0170, C15)
+
+A sparse search remapped its query to the segment's local term ids and sorted it by them (`remap_vector`); the batched
+search then summed a point's term contributions in that order, and the plain search scored through `score_vectors`
+in the same order. A segment numbers its terms in the order in which it met them, so the same point scored with the
+same weights summed its float contributions in a different order in segments of different data, and its score
+differed in the last bits. The consuming project appends points to a sealed shard (delta materialization) and compares
+it with a shard written whole, so it needs the same bits in both.
+
+A search now remaps its query with `IndicesTracker::remap_query`, which drops unknown terms and keeps the caller's
+order; `SearchContext::new` puts the posting lists back in that order after the batch loader returns them, and the
+plain search sums `weight * query_weight` over the posting lists in that order instead of calling `score_vectors`.
+Both searches then add a point's contributions in the query's order in every segment. Pruning and the batch path are
+unchanged otherwise; `remap_vector`, which stored vectors use, still sorts. `mod bm25` is public, so the consuming
+project can compute the term ids (`bm25::token_id`, murmur3 seed 0, `|i32|`) of its own unit-only weights. Changed
+files: `src/segment/index/sparse_index/indices_tracker.rs`,
+`src/segment/index/sparse_index/sparse_vector_index/read_view/search.rs`, `src/sparse/index/search_context.rs`,
+`src/lib.rs`. Two tests check them (section "Tests of the local patches").
+
 ## Tests of the local patches
 
 The SDK's own `cfg(test)` baseline does not compile (missing test fixtures and undeclared features), so its unit tests
@@ -192,6 +211,12 @@ checkout outside the consuming project's workspace, with Rust 1.98.1.
     of different data (300 vectors in `[-1, 1]`, 300 in `[-0.3, 0.3]`, and 3 vectors, which take the small-segment
     range) has the same int8 record (correction and codes, read from `quantized.data`) in all three, and the same int8
     score bits for four queries. Without bounds the shards share no record and the scores differ.
+  - `lexical_scores_do_not_depend_on_the_segments_term_order` (patch 9): three shards of the same 300 weighted points,
+    written in forward order, in reverse order, and as 200 points to which a shard reopened with `EdgeShard::load`
+    (no vacuum, no merge) added the last 100 in a second segment, return the same ids and score bits for 20 lexical
+    queries. With the query sorted by segment-local ids again (`remap_vector`) and the plain search on
+    `score_vectors`, it fails.
+  - `token_ids_are_public` (patch 9): `bm25::token_id` gives the pinned murmur3 ids of three terms.
 - `src/sparse/index/posting_list.rs` (patch 6): a scratch crate compiles `posting_list.rs` and
   `posting_list_common.rs` on their own and runs the file's test module (section 6).
 - `src/quantization/encoded_vectors_u8.rs` (tests only; consuming issue KG-2508, risk 3): the module `vnni_tests` adds

@@ -1,4 +1,4 @@
-// Added to published qdrant-edge 0.9.0: tests of local patches 7 and 8 through the public API,
+// Added to published qdrant-edge 0.9.0: tests of local patches 7, 8 and 9 through the public API,
 // with the shard configuration the knowledge graph writes. See provenance/README.md.
 
 // The knowledge graph writes its shards with these deprecated settings.
@@ -365,4 +365,110 @@ fn explicit_bounds_give_one_vector_the_same_codes_and_score_in_every_segment() {
         int8_score(&computed[0].1, query, u64::MAX),
         int8_score(&computed[1].1, query, u64::MAX),
     );
+}
+
+/// Points of up to 12 of 60 terms each, with weights that are not short binary fractions, so
+/// that sums in another order round differently.
+fn weighted_points(generator: &mut Lcg, count: u64) -> Vec<PointStructPersisted> {
+    (0..count)
+        .map(|id| {
+            let terms: Vec<(u32, f32)> = (0..1 + generator.next() % 12)
+                .map(|_| generator.next() as u32 % 60)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|index| (index, 0.1 + (generator.next() % 1000) as f32 / 997.0))
+                .collect();
+            point(id, vec![0.1; DIMENSIONS], &terms)
+        })
+        .collect()
+}
+
+/// Every hit of a query as `(id, score bits)`, by id: tied hits may come in any order.
+fn hit_set(points: Vec<ScoredPoint>) -> Vec<(u64, u32)> {
+    let mut hits: Vec<_> = hits(points)
+        .into_iter()
+        .map(|(id, bits)| match id {
+            PointId::NumId(id) => (id, bits),
+            PointId::Uuid(_) => panic!("numeric ids only"),
+        })
+        .collect();
+    hits.sort_unstable();
+    hits
+}
+
+/// Patch 9: a point's lexical score bits do not depend on the segment that holds it. Three
+/// shards hold the same points: one written in id order, one in reverse order (its segment meets
+/// the terms in another order, so it numbers them differently), and one whose last third was
+/// written into a second segment of a reopened shard that is not vacuumed (a delta). Every query,
+/// its terms in ascending order with weights that make the order of a sum matter, gets the same
+/// hits with the same score bits from all three.
+#[test]
+fn lexical_scores_do_not_depend_on_the_segments_term_order() {
+    let mut generator = Lcg(13);
+    let points = weighted_points(&mut generator, 300);
+    let forward = tempfile::tempdir().unwrap();
+    write(forward.path(), config(int8(None)), points.clone()).finish();
+    let reverse = tempfile::tempdir().unwrap();
+    write(
+        reverse.path(),
+        config(int8(None)),
+        points.iter().rev().cloned().collect(),
+    )
+    .finish();
+    let delta = tempfile::tempdir().unwrap();
+    write(delta.path(), config(int8(None)), points[..200].to_vec()).finish();
+    let mut reopened = config(int8(None));
+    reopened.optimizers = Some(EdgeOptimizersConfig {
+        indexing_threshold: Some(1),
+        default_segment_number: Some(usize::MAX),
+        max_segment_size: Some(16384),
+        vacuum_min_vector_number: Some(usize::MAX),
+        deleted_threshold: Some(1.0),
+        ..Default::default()
+    });
+    let writer = EdgeShard::load(delta.path(), Some(reopened)).unwrap();
+    writer
+        .update(UpdateOperation::PointOperation(
+            PointOperations::UpsertPoints(PointInsertOperations::PointsList(
+                points[200..].to_vec(),
+            )),
+        ))
+        .unwrap();
+    writer.optimize().unwrap();
+    writer.flush().unwrap();
+    writer.finish();
+    let shards: Vec<_> = [&forward, &reverse, &delta]
+        .into_iter()
+        .map(|directory| {
+            ReadOnlyEdgeShard::open_mmap(directory.path(), Some(config(int8(None)))).unwrap()
+        })
+        .collect();
+    assert!(shards[2].segments_count() > shards[0].segments_count());
+    for _ in 0..20 {
+        let terms: Vec<(u32, f32)> = (0..2 + generator.next() % 8)
+            .map(|_| generator.next() as u32 % 60)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|index| (index, 1.0 + (generator.next() % 3) as f32))
+            .collect();
+        let expected = hit_set(shards[0].query(lexical(&terms, Filter::default())).unwrap());
+        assert!(!expected.is_empty());
+        for shard in &shards[1..] {
+            assert_eq!(
+                hit_set(shard.query(lexical(&terms, Filter::default())).unwrap()),
+                expected,
+                "{terms:?}"
+            );
+        }
+    }
+}
+
+/// Patch 9: `bm25::token_id` is public and is murmur3 x86_32 (seed 0) of the term's UTF-8 bytes,
+/// read as `i32`, absolute value. The ids are pinned: the consuming project stores them in sealed
+/// shards, so a change of the hash is a format change there. "silver" hashes above `i32::MAX`.
+#[test]
+fn token_ids_are_public() {
+    assert_eq!(qdrant_edge::bm25::token_id("copper"), 1_068_379_420);
+    assert_eq!(qdrant_edge::bm25::token_id("silver"), 1_872_054_170);
+    assert_eq!(qdrant_edge::bm25::token_id("a"), 1_009_084_850);
 }

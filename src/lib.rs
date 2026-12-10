@@ -3,7 +3,9 @@
 // #![warn(unnameable_types)] // TODO: re-enable when cleaning up the API
 pub use edge::*;
 mod blobstore;
-mod bm25;
+// Modified from published qdrant-edge 0.9.0: public, for `bm25::token_id`. See
+// provenance/README.md.
+pub mod bm25;
 mod common;
 mod edge;
 mod posting_list;

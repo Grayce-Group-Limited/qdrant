@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: posting lists stay in the query's term order, and
+// the plain search sums in that order. See provenance/README.md.
+
 use std::cmp::{Ordering, max, min};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
@@ -47,6 +50,8 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
         vector_io_read_unit: usize,
     ) -> UioResult<SearchContext<'a, T>> {
         let mut postings_iterators = Vec::new();
+        // The query offset of each posting list, to restore the query's order below.
+        let mut offsets = Vec::new();
         // track min and max record ids across all posting lists
         let mut max_record_id = 0;
         let mut min_record_id = u32::MAX;
@@ -63,9 +68,15 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
                     query_index: query.indices[offset],
                     query_weight: query.values[offset],
                 });
+                offsets.push(offset);
             }
             Ok(())
         })?;
+        // The posting lists in the query's order, whatever order the batch loader returned them
+        // in: the searches add a point's contributions in this order.
+        let mut ordered: Vec<_> = offsets.into_iter().zip(postings_iterators).collect();
+        ordered.sort_by_key(|(offset, _)| *offset);
+        let postings_iterators: Vec<_> = ordered.into_iter().map(|(_, it)| it).collect();
         let top_results = TopK::new(top);
         // Query vectors with negative values can NOT use the pruning mechanism which relies on the pre-computed `max_next_weight`.
         // The max contribution per posting list that we calculate is not made to compute the max value of two negative numbers.
@@ -103,6 +114,9 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
 
             indices.clear();
             values.clear();
+            // The score, summed in the posting lists' order, the query's, as `advance_batch` sums
+            // it.
+            let mut sparse_score = 0.0;
             // collect indices and values for the current record id from the query's posting lists *only*
             for posting_iterator in self.postings_iterators.iter_mut() {
                 // rely on underlying binary search as the posting lists are sorted by record id
@@ -112,6 +126,7 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
                         // match for posting list
                         indices.push(posting_iterator.query_index);
                         values.push(element.weight);
+                        sparse_score += element.weight * posting_iterator.query_weight;
                     }
                 }
             }
@@ -123,11 +138,6 @@ impl<'a, T: PostingListIter> SearchContext<'a, T> {
             // Accumulate the sum of the length of the retrieved sparse vector and the query vector length
             // as measurement for CPU usage of plain search.
             HwMetric::Cpu.bump(self.query.indices.len() + values.len() * size_of::<DimWeight>());
-
-            // reconstruct sparse vector and score against query
-            let sparse_score =
-                score_vectors(&indices, &values, &self.query.indices, &self.query.values)
-                    .unwrap_or(Self::DEFAULT_SCORE);
 
             self.top_results.push(ScoredPointOffset {
                 score: sparse_score,
