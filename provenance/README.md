@@ -69,3 +69,14 @@ next branch from the pinned commit, not from an older branch.
 
 The crate stays outside the consuming project's Cargo workspace. In this nested location, `cargo metadata` discovers
 the enclosing workspace and fails; build and test from a copy outside it (section "Tests of the local patches").
+
+## Local patches
+
+Each patch is one commit of this branch, in this order. Each changed file carries a modification notice.
+
+### 1. Public feature initialization (carried from `c00671f4`)
+
+`src/edge/reexports.rs` re-exports the existing `FeatureFlags` and `init_feature_flags`. Defaults and normalization
+are unchanged. The consuming project initializes the flags once, before it opens any shard, and sets
+`write_segment_manifest = true`: the 0.9.0 read-only open reads `segments_manifest.json`, which a shard writes only
+under that flag.

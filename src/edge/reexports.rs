@@ -1,3 +1,7 @@
+// Modified from published qdrant-edge 0.9.0: expose existing feature initialization.
+// Original defaults and normalization are unchanged. See provenance/README.md.
+pub use crate::common::flags::{FeatureFlags, init_feature_flags};
+
 mod reexports_from_qdrant_crates {
     pub use crate::common::budget::ResourceBudget;
     pub use crate::segment::common::operation_error::{OperationError, OperationResult};
