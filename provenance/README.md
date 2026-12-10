@@ -105,3 +105,18 @@ else changes. The consuming project enables the feature. The other undeclared fe
 `max_search_threads` sizes the follower's search pool instead of the CPU-derived default of four threads per CPU.
 Changed files: `src/edge/read_only/lifecycle.rs`, `src/edge/read_only/tests.rs` (the two pool-size assertions of the
 0.8.0 patch, and the new argument at the other test call).
+
+### 5. In-RAM immutable dense advice (carried from `32822496`)
+
+The read-only follower computed normal advice for an `InRamMmap` dense storage but dropped it: the immutable dense
+vector blob was always mapped with the global advice (random by default) plus a sequential twin mapping. Since Linux
+6.3, reclaim ignores accesses through a random- or sequential-advised mapping, so a blob read on every exact search
+was the first page cache evicted under memory pressure. The storage type's advice is threaded into
+`ReadOnlyImmutableDenseVectorStorage::{preopen, open}` and `ImmutableDenseVectorData::{preopen, open}`; with normal
+advice the blob is mapped once, with that advice. The on-disk placement and the writer keep the global advice and the
+sequential twin. Changed files: `src/segment/vector_storage/dense/immutable_dense_vectors.rs`,
+`src/segment/vector_storage/dense/read_only/immutable/lifecycle.rs`,
+`src/segment/vector_storage/dense/read_only/immutable/mod.rs` (tests only) and
+`src/segment/vector_storage/read_only/lifecycle.rs`. Stored formats and search results are unchanged. The consuming
+project's test `release::corpus::tests::page_advice` checks the mapping flags of a sealed shard (consuming issue
+KG-1348).

@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0: the tests pass the open's new advice argument.
+// See provenance/README.md.
+
 use crate::common::universal_io::Populate;
 
 use crate::segment::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
@@ -27,6 +30,7 @@ pub struct ReadOnlyImmutableDenseVectorStorage<B: DenseVectorBlob> {
 mod tests {
     use crate::common::ambient;
     use crate::common::generic_consts::Random;
+    use crate::common::mmap::AdviceSetting;
     use crate::common::sorted_slice::SortedSlice;
     use crate::common::types::PointOffsetType;
     use crate::common::universal_io::{MmapFile, MmapFs};
@@ -86,7 +90,14 @@ mod tests {
 
         let storage = ReadOnlyImmutableDenseVectorStorage::<
             ImmutableDenseVectorData<VectorElementType, MmapFile>,
-        >::open(&MmapFs, dir.path(), DIM, Distance::Dot, Populate::No)
+        >::open(
+            &MmapFs,
+            dir.path(),
+            DIM,
+            Distance::Dot,
+            Populate::No,
+            AdviceSetting::Global,
+        )
         .unwrap();
 
         assert_eq!(storage.total_vector_count(), POINT_COUNT as usize);
@@ -136,7 +147,14 @@ mod tests {
 
         let mut reader = ReadOnlyImmutableDenseVectorStorage::<
             ImmutableDenseVectorData<VectorElementType, MmapFile>,
-        >::open(&MmapFs, dir.path(), DIM, Distance::Dot, Populate::No)
+        >::open(
+            &MmapFs,
+            dir.path(),
+            DIM,
+            Distance::Dot,
+            Populate::No,
+            AdviceSetting::Global,
+        )
         .unwrap();
         assert_eq!(reader.deleted_vector_count(), 0);
 
