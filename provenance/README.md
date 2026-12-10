@@ -1,0 +1,71 @@
+# Patched Edge SDK provenance
+
+This branch, `grayce/edge-0.9.0`, packages the published `qdrant-edge` 0.9.0 crate with the consuming project's local
+patches. It is maintained for the consuming project `Grayce-Group-Limited/Business-Intelligence-Platform-Knowledge-Graph`
+(vendored at `third-party/qdrant`), not as an upstream-supported Edge release. It replaces the 0.8.0 stack
+(`edge-sdk-0.8.0-bbd54cf6` and the `grayce/*` branches up to `af6638b4`), which is its first parent, so the history
+stays one line. No upstream pull request is open for any patch.
+
+```text
+crates.io qdrant-edge 0.9.0
+    -> unchanged standalone package import
+    -> LICENSE and this provenance file
+    -> rustfmt of the vendored Rust sources (layout only)
+    -> local patches, one commit each (sections below)
+    -> immutable consuming-project gitlink at third-party/qdrant
+```
+
+## Source identities
+
+- Archive: https://static.crates.io/crates/qdrant-edge/qdrant-edge-0.9.0.crate
+- Archive SHA256: `0bf059f7c7f5145aea9b8ccfea3e6f9bcf7d0fd2440132a1489c02124473468c`, equal to the `cksum` of
+  version 0.9.0 in the crates.io index (`https://index.crates.io/qd/ra/qdrant-edge`), checked on 10 Dec 2026.
+- Import commit: `09d080d7157a3595f79674132d0dcc2a38df5faf`, the first commit of this branch after `af6638b4`; its tree is the archive's 1,240 files without
+  changes (`diff -r` against the extracted archive is empty).
+- The manifest's version is 0.9.0; the immutable gitlink, not the version, identifies the patched tree. Do not use the
+  moving branch as a release identity.
+
+## Patches of the 0.8.0 stack that are not carried
+
+- The upstream HNSW fix `bbd54cf6f01fddbf63c779d682391ab8a6e885cf` (upstream PR 10239, `LinksContainer`'s
+  equidistant-candidate rule, with its duplicate-vector regression test): 0.9.0 contains it. Its
+  `src/segment/index/hnsw_index/links_container.rs` has the same `is_redundant` rule and test as the 0.8.0 stack's
+  patched file; the only differences are 0.9.0's own (`score_point` returns a result, the test takes an ambient
+  guard). So the `edge-layout.patch`, `bbd54cf.patch` and `modification-notice.patch` of the 0.8.0 stack are gone.
+
+## License and attribution
+
+The package declares Apache-2.0 and credits the Qdrant Team in its unchanged manifest. The archive includes no root
+license file. `../LICENSE` is the Apache-2.0 text the 0.8.0 stack fetched from upstream at
+`bbd54cf6f01fddbf63c779d682391ab8a6e885cf`, SHA256 `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4`.
+Each file a local patch changes carries a file-level modification notice (Apache-2.0 section 4(b)). Existing bundled
+source notices stay unchanged. This file does not claim a complete transitive-license audit.
+
+## Reproduce and verify the import
+
+Run from this checkout. Use a new, empty directory for the work.
+
+```sh
+set -eu
+sdk="$PWD"
+work="$(mktemp -d)"
+curl --fail --location https://static.crates.io/crates/qdrant-edge/qdrant-edge-0.9.0.crate -o "$work/source.crate"
+printf '%s  %s\n' 0bf059f7c7f5145aea9b8ccfea3e6f9bcf7d0fd2440132a1489c02124473468c "$work/source.crate" | sha256sum -c -
+tar -xzf "$work/source.crate" -C "$work"
+mkdir "$work/import"
+git -C "$sdk" archive 09d080d7157a3595f79674132d0dcc2a38df5faf | tar -x -C "$work/import"
+diff -r "$work/qdrant-edge-0.9.0" "$work/import"
+```
+
+## Build contract and maintenance
+
+The consuming project's maintainers own this branch, patch review and gitlink updates. For each update: authenticate
+the replacement archive, import it unchanged, carry every local patch as its own commit with a section here, and
+review an immutable commit before the gitlink moves. The consuming project's `SEARCH_ENGINE` constant and seal `SDK`
+label name the gitlink commit.
+
+The `grayce/*` branches form one stack: each starts from the commit the consuming project pinned before it. Start the
+next branch from the pinned commit, not from an older branch.
+
+The crate stays outside the consuming project's Cargo workspace. In this nested location, `cargo metadata` discovers
+the enclosing workspace and fails; build and test from a copy outside it (section "Tests of the local patches").
