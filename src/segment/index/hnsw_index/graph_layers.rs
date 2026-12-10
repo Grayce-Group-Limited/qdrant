@@ -41,9 +41,13 @@ use serde::{Deserialize, Serialize};
 use super::entry_points::{EntryPoint, EntryPoints};
 use super::graph_links::{GraphLinks, GraphLinksFormat, GraphLinksResidency};
 use super::{GraphWithVectorsScorers, HnswM};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::common::utils::rev_range;
-use crate::segment::index::hnsw_index::graph_links::{GraphLinksFormatParam, serialize_graph_links};
+use crate::segment::index::hnsw_index::graph_links::{
+    GraphLinksFormatParam, serialize_graph_links,
+};
 use crate::segment::index::hnsw_index::point_scorer::{FilteredBytesScorer, FilteredScorer};
 use crate::segment::index::hnsw_index::search_context::SearchContext;
 use crate::segment::index::visited_pool::{VisitedListHandle, VisitedPool};

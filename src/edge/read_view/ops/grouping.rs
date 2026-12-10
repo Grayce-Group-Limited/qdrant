@@ -1,4 +1,3 @@
-use ahash::AHashMap;
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
@@ -6,6 +5,7 @@ use crate::segment::types::{ScoredPoint, WithVector};
 pub use crate::shard::grouping::Group;
 use crate::shard::grouping::{GroupByDriver, RequestBudget};
 use crate::shard::query::{self, ShardQueryRequest};
+use ahash::AHashMap;
 
 use crate::edge::read_view::{EdgeReadView, ReadSegmentHandle};
 use crate::edge::requests::GroupRequest;

@@ -3,12 +3,12 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::slice;
 
-use ahash::HashMapExt as _;
 use crate::common::ambient::hw::HwMetric;
 use crate::common::mmap::Flusher;
 use crate::common::typelevel::False;
 use crate::common::types::{PointOffsetType, ScoreType};
 use crate::quantization::EncodedVectors;
+use ahash::HashMapExt as _;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 

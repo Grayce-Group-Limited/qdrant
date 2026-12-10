@@ -17,7 +17,6 @@ mod links_container;
 pub mod point_scorer;
 mod search_context;
 
-
 /// Scorers used for search over [CompressedWithVectors] format.
 ///
 /// [CompressedWithVectors]: graph_links::GraphLinksFormat::CompressedWithVectors

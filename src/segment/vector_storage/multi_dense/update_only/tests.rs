@@ -38,7 +38,8 @@ fn read_back(path: &std::path::Path) -> crate::segment::vector_storage::VectorSt
 }
 
 fn stored(storage: &crate::segment::vector_storage::VectorStorageEnum, slot: u32) -> Vec<Vec<f32>> {
-    let crate::segment::vector_storage::VectorStorageEnum::MultiDenseAppendableMemmap(storage) = storage
+    let crate::segment::vector_storage::VectorStorageEnum::MultiDenseAppendableMemmap(storage) =
+        storage
     else {
         panic!("expected an appendable multi-dense storage");
     };
@@ -100,7 +101,8 @@ fn missing_multi_vectors_own_no_rows() {
     drop(writer);
 
     let storage = read_back(dir.path());
-    let crate::segment::vector_storage::VectorStorageEnum::MultiDenseAppendableMemmap(inner) = &storage
+    let crate::segment::vector_storage::VectorStorageEnum::MultiDenseAppendableMemmap(inner) =
+        &storage
     else {
         panic!("expected an appendable multi-dense storage");
     };

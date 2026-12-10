@@ -18,7 +18,9 @@ use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::{DenseVector, VectorElementType};
 use crate::segment::spaces::metric::Metric;
-use crate::segment::spaces::simple::{CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric};
+use crate::segment::spaces::simple::{
+    CosineMetric, DotProductMetric, EuclidMetric, ManhattanMetric,
+};
 use crate::segment::types::{Distance, VectorStorageDatatype};
 
 // TurboQuant DataType (TQDT) storages run without shift+scale error correction.
@@ -87,7 +89,11 @@ pub(crate) fn quantized_vector_size(dim: usize, distance: Distance, bits: TQBits
         invert: false,
         deprecated_count: None,
     };
-    crate::quantization::encoded_vectors_tq::get_quantized_vector_size(&vector_parameters, bits, TQDT_MODE)
+    crate::quantization::encoded_vectors_tq::get_quantized_vector_size(
+        &vector_parameters,
+        bits,
+        TQDT_MODE,
+    )
 }
 
 /// Quantize then dequantize `vector` exactly as a dense TQ storage with this

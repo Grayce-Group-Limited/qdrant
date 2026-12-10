@@ -5,9 +5,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ahash::AHashMap;
 use crate::common::generic_consts::AccessPattern;
-use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs, UserData};
+use crate::common::universal_io::{
+    CachedReadFs, Populate, UniversalRead, UniversalReadFs, UserData,
+};
+use ahash::AHashMap;
 
 use super::iter::Iter;
 use super::{

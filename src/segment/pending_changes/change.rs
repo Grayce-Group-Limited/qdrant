@@ -9,7 +9,9 @@
 use ahash::AHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::segment::types::{PayloadFieldSchema, PayloadKeyType, PointIdType, SeqNumberType, VectorNameBuf};
+use crate::segment::types::{
+    PayloadFieldSchema, PayloadKeyType, PointIdType, SeqNumberType, VectorNameBuf,
+};
 
 pub type DeletedPoints = AHashMap<PointIdType, ProxyDeletedPoint>;
 

@@ -173,7 +173,6 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
 
-    use fs_err as fs;
     use crate::segment::data_types::vectors::{VectorInternal, VectorStructInternal};
     use crate::segment::json_path::JsonPath;
     use crate::segment::types::{
@@ -189,6 +188,7 @@ mod tests {
     use crate::shard::operations::vector_name_ops::DeleteVectorName;
     use crate::shard::operations::{CreateIndex, FieldIndexOperations, VectorNameOperations};
     use crate::shard::optimizers::config::default_segment_number;
+    use fs_err as fs;
     use uuid::Uuid;
 
     use crate::edge::config::vectors::EdgeVectorParams;

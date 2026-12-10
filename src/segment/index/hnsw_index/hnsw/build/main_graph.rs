@@ -8,7 +8,9 @@ use log::debug;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::id_tracker::{IdTrackerEnum, IdTrackerRead};
 use crate::segment::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
 use crate::segment::index::hnsw_index::graph_layers_healer::GraphLayersHealer;

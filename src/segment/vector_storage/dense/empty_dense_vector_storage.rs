@@ -251,7 +251,9 @@ mod tests {
     use crate::common::generic_consts::Random;
 
     use super::*;
-    use crate::segment::data_types::vectors::{MultiDenseVectorInternal, QueryVector, VectorInternal};
+    use crate::segment::data_types::vectors::{
+        MultiDenseVectorInternal, QueryVector, VectorInternal,
+    };
     use crate::segment::types::MultiVectorComparator;
     use crate::segment::vector_storage::raw_scorer::new_raw_scorer;
 

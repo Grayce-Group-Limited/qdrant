@@ -7,7 +7,9 @@ use crate::common::bitvec::BitSlice;
 use crate::common::mmap::{AdviceSetting, create_and_ensure_length};
 use crate::common::stored_bitslice::StoredBitSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{OpenOptions, Populate, StoredStruct, UniversalReadFs, UniversalWrite};
+use crate::common::universal_io::{
+    OpenOptions, Populate, StoredStruct, UniversalReadFs, UniversalWrite,
+};
 use fs_err as fs;
 
 use crate::segment::common::Flusher;

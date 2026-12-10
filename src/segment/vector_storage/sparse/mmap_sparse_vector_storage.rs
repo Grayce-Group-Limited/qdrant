@@ -15,12 +15,14 @@ use crate::common::iterator_ext::IteratorExt;
 use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{MmapFile, MmapFs, Populate, UserData};
-use fs_err as fs;
 use crate::sparse::common::sparse_vector::SparseVector;
+use fs_err as fs;
 
 use crate::segment::common::flags::FlagsMode;
 use crate::segment::common::flags::bitvec_flags::BitvecFlags;
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::VectorRef;
 use crate::segment::types::VectorStorageDatatype;
@@ -102,12 +104,13 @@ impl MmapSparseVectorStorage {
         // Storage
         let storage_dir = path.join(STORAGE_DIRNAME);
         fs::create_dir_all(&storage_dir)?;
-        let storage_options = crate::segment::common::blobstore_config::storage_config(CreateOptions {
-            page_size_bytes: DEFAULT_PAGE_SIZE_BYTES,
-            block_size_bytes: DEFAULT_BLOCK_SIZE_BYTES,
-            // Don't use built-in compression, as we will use bitpacking instead
-            compression: Compression::None,
-        });
+        let storage_options =
+            crate::segment::common::blobstore_config::storage_config(CreateOptions {
+                page_size_bytes: DEFAULT_PAGE_SIZE_BYTES,
+                block_size_bytes: DEFAULT_BLOCK_SIZE_BYTES,
+                // Don't use built-in compression, as we will use bitpacking instead
+                compression: Compression::None,
+            });
 
         let storage = Blobstore::new(MmapFs, storage_dir, storage_options).map_err(|err| {
             OperationError::service_error(format!(
@@ -429,10 +432,10 @@ mod test {
     use std::path::{Path, PathBuf};
 
     use crate::common::generic_consts::Random;
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
     use crate::sparse::common::sparse_vector;
     use crate::sparse::common::sparse_vector_fixture::random_sparse_vector;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
     use tempfile::Builder;
 
     use super::*;

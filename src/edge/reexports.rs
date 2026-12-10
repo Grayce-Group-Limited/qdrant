@@ -1,7 +1,9 @@
 mod reexports_from_qdrant_crates {
     pub use crate::common::budget::ResourceBudget;
     pub use crate::segment::common::operation_error::{OperationError, OperationResult};
-    pub use crate::segment::data_types::facets::{FacetHit, FacetResponse, FacetValue, FacetValueHit};
+    pub use crate::segment::data_types::facets::{
+        FacetHit, FacetResponse, FacetValue, FacetValueHit,
+    };
     pub use crate::segment::data_types::fully_qualified_point::FullyQualifiedPoint;
     pub use crate::segment::data_types::index::{
         BoolIndexParams, DatetimeIndexParams, DisabledStemmerParams, FloatIndexParams,
@@ -58,7 +60,9 @@ mod reexports_from_qdrant_crates {
     pub use crate::shard::operations::{
         CollectionUpdateOperations as UpdateOperation, CreateIndex, FieldIndexOperations,
     };
-    pub use crate::shard::query::formula::{ExpressionInternal as Expression, FormulaInternal as Formula};
+    pub use crate::shard::query::formula::{
+        ExpressionInternal as Expression, FormulaInternal as Formula,
+    };
     pub use crate::shard::query::query_enum::QueryEnum;
     pub use crate::shard::query::text::TextScoringQuery;
     pub use crate::shard::query::{
@@ -71,7 +75,9 @@ pub use reexports_from_qdrant_crates::*;
 
 /// TODO: We need to do something these duplicates of Vector/Point structures
 mod todo_to_clean_up {
-    pub use crate::segment::data_types::vectors::{VectorInternal, VectorRef, VectorStructInternal};
+    pub use crate::segment::data_types::vectors::{
+        VectorInternal, VectorRef, VectorStructInternal,
+    };
     pub use crate::shard::operations::point_ops::{
         PointStructPersisted, VectorPersisted, VectorStructPersisted,
     };

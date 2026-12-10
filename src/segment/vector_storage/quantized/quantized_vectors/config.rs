@@ -119,7 +119,10 @@ impl QuantizedVectorsConfig {
 
     /// Whether this config should be materialized in RAM (vs. kept as a read-only mmap),
     /// given whether the source vector storage is on disk.
-    pub(in crate::segment::vector_storage::quantized) fn is_ram(&self, cold_vector_storage: bool) -> bool {
+    pub(in crate::segment::vector_storage::quantized) fn is_ram(
+        &self,
+        cold_vector_storage: bool,
+    ) -> bool {
         self.memory_placement(cold_vector_storage) == Memory::Pinned
     }
 

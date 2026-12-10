@@ -1,12 +1,12 @@
 //! Finding a point's copies across segments. Used by the update-only and
 //! delete-only shards.
 
-use ahash::AHashMap;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalReadFsAsync;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::segment::update_only::{LookupSegment, TrackerLookup};
 use crate::segment::types::{PointIdType, SeqNumberType};
+use ahash::AHashMap;
 use uuid::Uuid;
 
 /// What locating points needs from a segment.

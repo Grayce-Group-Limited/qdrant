@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::storage_version::{StorageVersion, VERSION_FILE};
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{
     CachedFs, CachedReadFs, FileInfo, Populate, UniversalReadFsAsync, read_json_via,
 };
+use atomic_refcell::AtomicRefCell;
 
 use super::LookupSegment;
 use crate::segment::common::deferred_points::segment_deferred_internal_id;

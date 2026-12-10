@@ -4,16 +4,18 @@ use std::sync::atomic::AtomicBool;
 
 use crate::common::ambient;
 use crate::common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
+use crate::segment::data_types::load_profile::LoadProfile;
+use crate::segment::index::UniversalReadExt;
+use crate::segment::segment::read_only::{ReadOnlySegment, build_cached_fs_async};
 use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use parking_lot::{Mutex, RwLock};
 use rayon::ThreadPool;
 use rayon::prelude::*;
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
-use crate::segment::data_types::load_profile::LoadProfile;
-use crate::segment::index::UniversalReadExt;
-use crate::segment::segment::read_only::{ReadOnlySegment, build_cached_fs_async};
 use uuid::Uuid;
 
 /// Open the given segments and return the ones that loaded, in input order.

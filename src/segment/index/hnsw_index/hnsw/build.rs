@@ -15,14 +15,18 @@ use rayon::ThreadPool;
 use super::old_index::{OldIndexCandidate, payload_hnsw_m, payload_links_reusable};
 use super::telemetry::HNSWSearchesTelemetry;
 use super::{HNSW_USE_HEURISTIC, HNSWIndex, HnswIndexOpenArgs, derive_config};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::id_tracker::IdTrackerRead;
 use crate::segment::index::hnsw_index::HnswM;
 use crate::segment::index::hnsw_index::config::HnswGraphConfig;
 use crate::segment::index::hnsw_index::graph::HnswGraph;
 use crate::segment::index::hnsw_index::graph_layers::GraphLayers;
 use crate::segment::index::hnsw_index::graph_layers_builder::GraphLayersBuilder;
-use crate::segment::index::hnsw_index::graph_links::{GraphLinksFormatParam, StorageGraphLinksVectors};
+use crate::segment::index::hnsw_index::graph_links::{
+    GraphLinksFormatParam, StorageGraphLinksVectors,
+};
 use crate::segment::segment_constructor::VectorIndexBuildArgs;
 use crate::segment::vector_storage::quantized::quantized_vectors::QuantizedVectors;
 use crate::segment::vector_storage::{VectorStorageEnum, VectorStorageRead};

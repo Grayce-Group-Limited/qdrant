@@ -3,9 +3,9 @@ use std::iter::Peekable;
 
 use crate::common::math::scaled_fast_sigmoid;
 use crate::common::types::ScoreType;
+use crate::sparse::common::sparse_vector::SparseVector;
 use itertools::Itertools;
 use serde::Serialize;
-use crate::sparse::common::sparse_vector::SparseVector;
 
 use super::{Query, TransformInto};
 use crate::segment::common::operation_error::{OperationError, OperationResult};
@@ -269,9 +269,9 @@ mod test {
 
     use crate::common::math::scaled_fast_sigmoid;
     use crate::common::types::ScoreType;
+    use crate::sparse::common::sparse_vector::SparseVector;
     use proptest::prelude::*;
     use rstest::rstest;
-    use crate::sparse::common::sparse_vector::SparseVector;
 
     use super::{avg_vector_for_recommendation, avg_vectors};
     use crate::segment::common::operation_error::OperationError;

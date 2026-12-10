@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
 #[cfg(feature = "testing")]
 use crate::common::ambient::AmbientContext;
 use crate::common::ambient::Handoff;
@@ -10,6 +9,7 @@ use crate::common::bitvec::BitSlice;
 use crate::common::cow::SimpleCow;
 use crate::common::types::ScoreType;
 use crate::sparse::common::types::{DimId, DimWeight};
+use ahash::AHashMap;
 
 use crate::segment::data_types::tiny_map;
 use crate::segment::index::query_optimization::rescore_formula::parsed_formula::ParsedFormula;

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use crate::common::ambient;
-use parking_lot::RwLock;
 use crate::segment::data_types::vectors::{DEFAULT_VECTOR_NAME, only_default_vector};
 use crate::segment::entry::ReadSegmentEntry as _;
 use crate::segment::entry::entry_point::SegmentEntry as _;
@@ -10,6 +9,7 @@ use crate::segment::types::{
     Condition, FieldCondition, Filter, Match, MatchValue, PayloadKeyType, PointIdType,
     ValueVariants,
 };
+use parking_lot::RwLock;
 use tempfile::Builder;
 
 use crate::shard::fixtures::{

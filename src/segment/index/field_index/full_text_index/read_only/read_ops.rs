@@ -11,7 +11,9 @@ use super::ReadOnlyFullTextIndex;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::index::UniversalReadExt;
 use crate::segment::index::condition_checker::ConditionCheckerEnum;
-use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
+use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{
+    Bm25Accept, Bm25Query,
+};
 use crate::segment::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };

@@ -7,11 +7,11 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
 use crate::common::ambient;
 use crate::common::condition_checker::ConditionChecker as _;
 use crate::common::flags::FeatureFlags;
 use crate::common::types::{DeferredBehavior, PointOffsetType};
+use ahash::AHashMap;
 use itertools::Itertools as _;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -31,7 +31,9 @@ use crate::segment::id_tracker::IdTrackerRead as _;
 use crate::segment::index::PayloadIndexRead as _;
 use crate::segment::index::field_index::nested_index::ElementMapRead as _;
 use crate::segment::index::field_index::null_index::NullIndexRead as _;
-use crate::segment::index::field_index::{FieldIndex, FieldIndexRead as _, PayloadFieldIndexRead as _};
+use crate::segment::index::field_index::{
+    FieldIndex, FieldIndexRead as _, PayloadFieldIndexRead as _,
+};
 use crate::segment::index::payload_config::PayloadIndexType;
 use crate::segment::json_path::JsonPath;
 use crate::segment::payload_storage::query_checker::check_payload;
@@ -556,7 +558,8 @@ fn assert_field_indexes_equal(flat: &Segment, nested: &Segment, field: &JsonPath
                      flattened {flat_count}, deleted {deleted}",
                 );
             }
-            Some(crate::segment::index::field_index::nested_index::ElementMap::Mutable(_)) | None => {
+            Some(crate::segment::index::field_index::nested_index::ElementMap::Mutable(_))
+            | None => {
                 assert_eq!(
                     flat_count, nested_count,
                     "{field}: indexed points of {flat_field_index:?}",
@@ -1221,7 +1224,12 @@ fn indexes_follow_input_paths(
         .unwrap();
     check(&segment, 0, &[], false);
     segment
-        .set_payload(8, 1.into(), &crate::segment::payload_json! { "offers": [{}] }, &None)
+        .set_payload(
+            8,
+            1.into(),
+            &crate::segment::payload_json! { "offers": [{}] },
+            &None,
+        )
         .unwrap();
     check(&segment, 1, &[], false);
     segment
@@ -1330,7 +1338,8 @@ fn check_text_against_reference(
     let reference = text_segment(dir, &reference_points, false);
 
     let key = JsonPath::from_str("offers[].title").unwrap();
-    let crate::segment::types::PayloadSchemaParams::Text(params) = text_schema(false).expand().into_owned()
+    let crate::segment::types::PayloadSchemaParams::Text(params) =
+        text_schema(false).expand().into_owned()
     else {
         unreachable!()
     };

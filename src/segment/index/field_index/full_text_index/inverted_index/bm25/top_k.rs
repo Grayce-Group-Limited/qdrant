@@ -7,7 +7,9 @@ use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select
 use crate::common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 
 use super::{Bm25Query, TermCursors};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 
 /// Candidates the on-disk index gathers before reading their lengths, one
 /// batch per block. Large enough to hide a remote read's latency behind the

@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 
 use crate::common::progress_tracker::ProgressTree;
 use crate::common::types::PointOffsetType;
-use schemars::JsonSchema;
 use crate::segment::common::BYTES_IN_KB;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

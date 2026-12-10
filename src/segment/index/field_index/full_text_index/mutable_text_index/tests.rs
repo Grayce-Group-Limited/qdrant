@@ -21,7 +21,9 @@ fn filter_request(text: &str) -> FieldCondition {
 fn test_full_text_indexing() {
     use crate::common::ambient;
 
-    use crate::segment::index::field_index::{PayloadFieldIndex, PayloadFieldIndexRead, ValueIndexer};
+    use crate::segment::index::field_index::{
+        PayloadFieldIndex, PayloadFieldIndexRead, ValueIndexer,
+    };
 
     let payloads: Vec<_> = vec![
         serde_json::json!(

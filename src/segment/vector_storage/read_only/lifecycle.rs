@@ -6,7 +6,9 @@ use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, Univers
 use super::VectorStorageReadEnum;
 use crate::segment::common::flags::in_memory_bitvec_flags::InMemoryBitvecFlags;
 use crate::segment::common::operation_error::OperationResult;
-use crate::segment::data_types::vectors::{VectorElementType, VectorElementTypeByte, VectorElementTypeHalf};
+use crate::segment::data_types::vectors::{
+    VectorElementType, VectorElementTypeByte, VectorElementTypeHalf,
+};
 use crate::segment::index::hnsw_index::HnswGraph;
 use crate::segment::index::hnsw_index::hnsw::graph_residency;
 use crate::segment::types::{VectorDataConfig, VectorStorageDatatype, VectorStorageType};

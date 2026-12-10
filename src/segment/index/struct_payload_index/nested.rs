@@ -5,7 +5,9 @@ use crate::segment::common::operation_error::OperationResult;
 use crate::segment::id_tracker::{IdTrackerEnum, IdTrackerRead as _};
 use crate::segment::index::field_index::FieldIndex;
 use crate::segment::index::field_index::index_selector::IndexSelector;
-use crate::segment::index::field_index::nested_index::{ElementMap, ElementMapRead as _, NestedFieldIndex};
+use crate::segment::index::field_index::nested_index::{
+    ElementMap, ElementMapRead as _, NestedFieldIndex,
+};
 use crate::segment::index::payload_config::FullPayloadIndexType;
 use crate::segment::json_path::JsonPath;
 use crate::segment::types::{PayloadFieldSchema, PayloadKeyTypeRef};

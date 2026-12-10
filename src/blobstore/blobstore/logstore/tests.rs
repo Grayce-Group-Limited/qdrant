@@ -6,9 +6,13 @@ use fs_err as fs;
 use tempfile::TempDir;
 
 use crate::blobstore::blobstore::reader::CONFIG_FILENAME;
-use crate::blobstore::config::{Compression, DEFAULT_PAGE_SIZE_BYTES, LogstoreConfig, Mode, StorageConfig};
+use crate::blobstore::config::{
+    Compression, DEFAULT_PAGE_SIZE_BYTES, LogstoreConfig, Mode, StorageConfig,
+};
 use crate::blobstore::error::BlobstoreError;
-use crate::blobstore::fixtures::{Payload, default_config, empty_storage_append_only, random_payload};
+use crate::blobstore::fixtures::{
+    Payload, default_config, empty_storage_append_only, random_payload,
+};
 use crate::blobstore::tracker::append_only::AppendOnlyTracker;
 use crate::blobstore::tracker::compacted::CompactedTracker;
 use crate::blobstore::tracker::{PointOffset, ValuePointer};
@@ -873,7 +877,9 @@ fn test_compacted_flusher_skips_later_puts() {
 /// `test_preopen_schedules_files_for_open`.
 #[tokio::test]
 async fn test_preopen_schedules_compacted_tracker() {
-    use crate::common::universal_io::{CachedFs, CachedReadFs, ReadOnly, UniversalRead, UniversalReadFs};
+    use crate::common::universal_io::{
+        CachedFs, CachedReadFs, ReadOnly, UniversalRead, UniversalReadFs,
+    };
 
     let (dir, mut storage) = empty_byte_storage(Compression::None);
     ambient::test(|| storage.put_value(0, &vec![7; 10], HwMetric::PayloadIoWrite)).unwrap();

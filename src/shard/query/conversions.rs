@@ -1,7 +1,3 @@
-use api::conversions::json::json_path_from_proto;
-use api::{grpc, rest};
-use itertools::Itertools;
-use ordered_float::OrderedFloat;
 use crate::segment::common::reciprocal_rank_fusion::DEFAULT_RRF_K;
 use crate::segment::data_types::order_by::OrderBy;
 use crate::segment::data_types::vectors::{
@@ -11,11 +7,17 @@ use crate::segment::index::field_index::full_text_index::Bm25Params;
 use crate::segment::index::query_optimization::rescore_formula::parsed_formula::{
     DecayKind, ParsedFormula,
 };
-use crate::segment::types::{Filter, SearchParams, VectorNameBuf, WithPayloadInterface, WithVector};
+use crate::segment::types::{
+    Filter, SearchParams, VectorNameBuf, WithPayloadInterface, WithVector,
+};
 use crate::segment::vector_storage::query::{
     ContextQuery, DiscoverQuery, FeedbackItem, NaiveFeedbackCoefficients, NaiveFeedbackQuery,
     RecoQuery,
 };
+use api::conversions::json::json_path_from_proto;
+use api::{grpc, rest};
+use itertools::Itertools;
+use ordered_float::OrderedFloat;
 
 use crate::shard::query::formula::*;
 use crate::shard::query::query_enum::*;

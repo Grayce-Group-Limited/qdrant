@@ -24,10 +24,10 @@ pub(crate) mod tests;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use live_reload::LiveReloadOutcome;
-use parking_lot::{Mutex, RwLock};
 use crate::segment::data_types::load_profile::LoadProfile;
 use crate::segment::index::UniversalReadExt;
+pub use live_reload::LiveReloadOutcome;
+use parking_lot::{Mutex, RwLock};
 
 use crate::edge::EdgeConfig;
 pub use crate::edge::read_only::enumerate::{

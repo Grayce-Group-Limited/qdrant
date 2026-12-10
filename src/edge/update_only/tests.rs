@@ -213,7 +213,9 @@ mod store {
     use crate::shard::operations::CollectionUpdateOperations::PayloadOperation;
     use crate::shard::operations::payload_ops::{PayloadOps, SetPayloadOp};
     use crate::shard::operations::point_ops::PointInsertOperationsInternal::PointsList;
-    use crate::shard::operations::point_ops::PointOperations::{UpsertPoints, UpsertPointsConditional};
+    use crate::shard::operations::point_ops::PointOperations::{
+        UpsertPoints, UpsertPointsConditional,
+    };
     use crate::shard::operations::point_ops::{
         ConditionalInsertOperationInternal, PointStructPersisted, UpdateMode, VectorStructPersisted,
     };
@@ -1555,7 +1557,8 @@ fn recovery_after_a_failed_reload_keeps_the_committed_vector() {
     use crate::edge::read_only::tests::VECTOR_NAME;
 
     init_serverless_feature_flags();
-    let _scope = crate::common::ambient::unmeasured_guard(crate::common::reason::reason("Test code"));
+    let _scope =
+        crate::common::ambient::unmeasured_guard(crate::common::reason::reason("Test code"));
     let dir = leader_with_ten_points("edge-relink-reload");
     let manifest: SegmentsManifest =
         serde_json::from_slice(&fs_err::read(segment_manifest_path(dir.path())).unwrap()).unwrap();

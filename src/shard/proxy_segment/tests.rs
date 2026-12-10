@@ -1,12 +1,10 @@
 use std::sync::atomic::AtomicBool;
 
-use ahash::{AHashMap, AHashSet};
 use crate::common::ambient::hw::HwMetric;
 use crate::common::ambient::{AmbientContext, Handoff};
 use crate::common::flags::{FeatureFlags, init_feature_flags};
 use crate::common::types::DeferredBehavior;
 use crate::common::{ambient, tar_ext};
-use fs_err::File;
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::data_types::query_context::QueryContext;
 use crate::segment::data_types::vectors::{DEFAULT_VECTOR_NAME, QueryVector, only_default_vector};
@@ -15,6 +13,8 @@ use crate::segment::entry::{
     StorageSegmentEntry as _,
 };
 use crate::segment::types::{FieldCondition, PayloadSchemaType, PointAtOffset};
+use ahash::{AHashMap, AHashSet};
+use fs_err::File;
 use tempfile::Builder;
 
 use super::*;
@@ -903,7 +903,8 @@ fn test_double_proxy_pending_changes_levels() {
     let flushed_version = outer_proxy.flush(false).unwrap();
     assert_eq!(flushed_version, 101);
 
-    let log_files = crate::segment::pending_changes::list_pending_changes_log_files(&wrapped_segment_dir);
+    let log_files =
+        crate::segment::pending_changes::list_pending_changes_log_files(&wrapped_segment_dir);
     assert_eq!(
         log_files,
         vec![inner_log_path, outer_log_path],

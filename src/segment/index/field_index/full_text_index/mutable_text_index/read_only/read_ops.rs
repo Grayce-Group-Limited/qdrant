@@ -8,7 +8,9 @@ use super::super::super::inverted_index::{ParsedQuery, TokenId};
 use super::super::super::tokenizers::Tokenizer;
 use super::ReadOnlyAppendableFullTextIndex;
 use crate::segment::common::operation_error::OperationResult;
-use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
+use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{
+    Bm25Accept, Bm25Query,
+};
 use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition};
 use crate::segment::index::payload_config::StorageType;
 use crate::segment::types::{FieldCondition, PayloadKeyType};

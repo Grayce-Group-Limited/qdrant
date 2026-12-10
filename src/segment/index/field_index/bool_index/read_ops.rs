@@ -19,14 +19,18 @@
 use std::path::PathBuf;
 
 use crate::common::ambient::hw::{HwMeasurementIteratorExt, HwMetric};
-use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
+use crate::common::condition_checker::{
+    CheckItem, ConditionChecker, Rest, Select, default_check_batched,
+};
 use crate::common::types::PointOffsetType;
 use serde_json::Value;
 
 use crate::segment::common::flags::roaring_flags::RoaringFlagsRead;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::common::utils::MultiValue;
-use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::segment::index::field_index::{
+    CardinalityEstimation, PayloadBlockCondition, PrimaryCondition,
+};
 use crate::segment::index::payload_config::{ImmutableLayout, StorageType};
 use crate::segment::index::query_optimization::rescore_formula::value_retriever::VariableRetrieverFn;
 use crate::segment::telemetry::PayloadIndexTelemetry;

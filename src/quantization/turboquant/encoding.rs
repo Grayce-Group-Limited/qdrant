@@ -134,7 +134,7 @@ impl TurboQuantizer {
             // Already scaled onto the grid by `quantize_impl`.
             out.extend(scaled.into_iter().map(|val| {
                 crate::quantization::turboquant::simd::query8bit::signed_code(
-                    val.round().clamp(-127.0, 127.0) as i32
+                    val.round().clamp(-127.0, 127.0) as i32,
                 )
             }));
             out.extend_from_slice(extras.as_bytes());

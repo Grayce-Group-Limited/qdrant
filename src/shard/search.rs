@@ -1,6 +1,4 @@
 use crate::common::types::ScoreType;
-#[cfg(feature = "api")]
-use itertools::Itertools as _;
 use crate::segment::data_types::load_profile::LoadProfile;
 #[cfg(feature = "api")]
 use crate::segment::data_types::vectors::NamedQuery;
@@ -10,6 +8,8 @@ use crate::segment::types::{
 };
 #[cfg(feature = "api")]
 use crate::segment::{data_types::vectors::VectorInternal, vector_storage::query::ContextPair};
+#[cfg(feature = "api")]
+use itertools::Itertools as _;
 
 use crate::shard::query::query_enum::QueryEnum;
 
@@ -358,9 +358,9 @@ pub fn group_search_batches(searches: &[CoreSearchRequest]) -> Vec<SearchBatchGr
 
 #[cfg(test)]
 mod tests {
-    use ahash::AHashSet;
     use crate::segment::data_types::vectors::{NamedQuery, VectorInternal};
     use crate::segment::types::{Condition, HasIdCondition};
+    use ahash::AHashSet;
 
     use super::*;
 

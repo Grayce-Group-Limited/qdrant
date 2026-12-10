@@ -18,7 +18,9 @@ use super::graph_layers::{
 };
 use super::graph_links::{GraphLinks, GraphLinksFile, GraphLinksResidency};
 use super::{GraphWithVectorsScorers, HnswM};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::common::utils::rev_range;
 use crate::segment::index::hnsw_index::point_scorer::{FilteredBytesScorer, FilteredScorer};
 use crate::segment::index::hnsw_index::search_context::SearchContext;

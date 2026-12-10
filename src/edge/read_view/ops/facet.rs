@@ -91,11 +91,11 @@ impl<H: ReadSegmentHandle> EdgeReadView<H> {
 
 #[cfg(test)]
 mod tests {
-    use ahash::AHashSet;
     use crate::segment::data_types::facets::{FacetValue, FacetValueHit};
     use crate::segment::types::{HasIdCondition, PayloadFieldSchema, PayloadSchemaType};
     use crate::shard::operations::CollectionUpdateOperations::FieldIndexOperation;
     use crate::shard::operations::{CreateIndex, FieldIndexOperations};
+    use ahash::AHashSet;
 
     use super::*;
     use crate::edge::test_helpers::{point_with_group, test_config, upsert};

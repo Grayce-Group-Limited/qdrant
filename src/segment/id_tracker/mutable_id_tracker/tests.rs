@@ -599,7 +599,10 @@ fn in_memory_id_tracker_vs_mutable_tracker_congruence() {
         assert_eq!(internal_id_mmap, internal_id_in_memory);
 
         if mutable_id_tracker
-            .internal_id_with_behavior(point_id, crate::common::types::DeferredBehavior::VisibleOnly)
+            .internal_id_with_behavior(
+                point_id,
+                crate::common::types::DeferredBehavior::VisibleOnly,
+            )
             .is_some()
         {
             mutable_id_tracker.drop(point_id).unwrap();
@@ -612,7 +615,10 @@ fn in_memory_id_tracker_vs_mutable_tracker_congruence() {
             .unwrap();
 
         if in_memory_id_tracker
-            .internal_id_with_behavior(point_id, crate::common::types::DeferredBehavior::VisibleOnly)
+            .internal_id_with_behavior(
+                point_id,
+                crate::common::types::DeferredBehavior::VisibleOnly,
+            )
             .is_some()
         {
             in_memory_id_tracker.drop(point_id).unwrap();

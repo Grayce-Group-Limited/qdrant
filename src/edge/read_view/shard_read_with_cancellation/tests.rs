@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::universal_io::MmapFile;
-use parking_lot::{RwLock, RwLockReadGuard};
 use crate::segment::common::operation_error::OperationError;
 use crate::segment::data_types::vectors::{NamedQuery, VectorInternal};
 use crate::segment::segment::read_only::ReadOnlySegment;
 use crate::shard::query::ScoringQuery;
 use crate::shard::query::query_enum::QueryEnum;
+use parking_lot::{RwLock, RwLockReadGuard};
 
 use super::*;
 use crate::edge::read_only::tests::{VECTOR_NAME, open_follower, test_config, upsert};

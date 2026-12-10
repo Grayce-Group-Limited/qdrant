@@ -4,9 +4,6 @@ use std::path::{Path, PathBuf};
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::common::universal_io::{MmapFs, UniversalAppendFs, UniversalWriteFsAsync};
-use futures::StreamExt as _;
-use parking_lot::RwLock;
-use rayon::prelude::*;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::entry::{NonAppendableSegmentEntry as _, StorageSegmentEntry as _};
 use crate::segment::json_path::JsonPath;
@@ -14,6 +11,9 @@ use crate::segment::segment::update_only::{LookupSegment, UpdateOnlySegmentEnum}
 use crate::segment::segment_constructor::build_segment;
 use crate::segment::types::{PayloadFieldSchema, SegmentConfig};
 use crate::shard::files::SEGMENTS_PATH;
+use futures::StreamExt as _;
+use parking_lot::RwLock;
+use rayon::prelude::*;
 use uuid::Uuid;
 
 use crate::edge::read_only::{ListedSegment, LocalSegmentEnumerator, SegmentEnumerator};

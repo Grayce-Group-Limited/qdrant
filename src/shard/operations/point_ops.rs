@@ -4,9 +4,6 @@ use std::hash::{Hash, Hasher};
 use std::mem;
 
 use crate::common::validation::validate_multi_vector;
-use itertools::Itertools as _;
-use ordered_float::OrderedFloat;
-use schemars::JsonSchema;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::common::utils::unordered_hash_unique;
 use crate::segment::data_types::named_vectors::NamedVectors;
@@ -16,9 +13,12 @@ use crate::segment::data_types::vectors::{
     MultiDenseVectorInternal, VectorInternal, VectorRef, VectorStructInternal,
 };
 use crate::segment::types::{Filter, Payload, PointIdType, RawPayload, VectorNameBuf};
+use crate::sparse::common::types::{DimId, DimWeight};
+use itertools::Itertools as _;
+use ordered_float::OrderedFloat;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use crate::sparse::common::types::{DimId, DimWeight};
 use strum::{EnumDiscriminants, EnumIter};
 use validator::{Validate, ValidationErrors};
 

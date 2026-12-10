@@ -13,7 +13,9 @@ use crate::segment::index::field_index::CardinalityEstimation;
 use crate::segment::index::hnsw_index::graph_layers::SearchAlgorithm;
 use crate::segment::index::query_estimator::adjust_to_available_vectors;
 use crate::segment::index::sample_estimation::sample_check_cardinality;
-use crate::segment::types::{ACORN_MAX_SELECTIVITY_DEFAULT, Filter, QuantizationSearchParams, SearchParams};
+use crate::segment::types::{
+    ACORN_MAX_SELECTIVITY_DEFAULT, Filter, QuantizationSearchParams, SearchParams,
+};
 use crate::segment::vector_storage::quantized::quantized_vectors::QuantizedVectorsRead;
 use crate::segment::vector_storage::{RawScorerBuilder, VectorStorageRead};
 

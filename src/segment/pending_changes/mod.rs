@@ -51,7 +51,9 @@ use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::vector_name_config::VectorNameConfig;
 use crate::segment::entry::entry_point::{NonAppendableSegmentEntry, StorageSegmentEntry as _};
 use crate::segment::segment::Segment;
-use crate::segment::types::{PayloadKeyType, PointIdType, SegmentConfig, SeqNumberType, VectorNameBuf};
+use crate::segment::types::{
+    PayloadKeyType, PointIdType, SegmentConfig, SeqNumberType, VectorNameBuf,
+};
 
 /// Manages the pending changes of a single proxy segment layer.
 ///

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::universal_io::{CachedFs, UniversalReadFsAsync};
+use atomic_refcell::AtomicRefCell;
 
 pub(super) use self::lifecycle::{WRITER_POPULATE, build_cached_fs};
 use super::WriterIdTrackerState;

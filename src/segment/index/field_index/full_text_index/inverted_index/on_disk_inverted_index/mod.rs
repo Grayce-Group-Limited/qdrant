@@ -13,8 +13,8 @@ use crate::common::universal_io::{
     CachedReadFs, MmapFile, MmapFs, OkNotFound, OneshotFile, OpenOptions, Populate, ReadRange,
     TypedStorage, UioResult, UniversalRead, UniversalReadFs, UniversalWriteFs, UserData,
 };
-use on_disk_postings::{OnDiskPostings, preopen_postings};
 use crate::posting_list::{PostingListView, PostingValue};
+use on_disk_postings::{OnDiskPostings, preopen_postings};
 use types::ZerocopyPostingValue;
 
 use self::create_postings::create_postings_file;

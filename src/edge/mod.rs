@@ -17,6 +17,8 @@ pub use types::*;
 #[cfg(test)]
 mod test_helpers;
 
+pub use crate::shard::files::WAL_PATH;
+pub use crate::shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 pub use builders::{
     Bm25ParamsBuilder, BoolIndexParamsBuilder, CountRequestBuilder, DatetimeIndexParamsBuilder,
     EdgeConfigBuilder, EdgeSparseVectorParamsBuilder, EdgeVectorParamsBuilder, FacetRequestBuilder,
@@ -44,8 +46,6 @@ pub use requests::{
     CountRequest, FacetRequest, GroupRequest, Prefetch, QueryBatchRequest, QueryRequest,
     RetrieveRequest, ScrollRequest, SearchMatrixRequest, SearchRequest,
 };
-pub use crate::shard::files::WAL_PATH;
-pub use crate::shard::segment_manifest::{SegmentManifestState, SegmentsManifest};
 #[cfg(feature = "serverless")]
 pub use update_only::{
     PointAction, PointApplyKind, PointApplyRecord, PointCopy, PointPreview, PointUpdates,

@@ -2,11 +2,11 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 
-use ahash::AHashMap;
 use crate::common::generic_consts::{AccessPattern, Random, Sequential};
 use crate::common::maybe_uninit::maybe_uninit_fill_from;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{ReadPipeline, ReadRange, TypedStorage, UniversalRead, UserData};
+use ahash::AHashMap;
 
 use super::ReadOnlyChunkedVectors;
 use crate::segment::common::operation_error::{OperationError, OperationResult};

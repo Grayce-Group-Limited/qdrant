@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::tar_unpack::tar_unpack_file;
-use fs_err as fs;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::segment::Segment;
+use fs_err as fs;
 
 use crate::shard::files::{ShardDataFiles, get_shard_data_files, segments_path};
 use crate::shard::snapshots::snapshot_manifest::SnapshotManifest;
@@ -94,7 +94,8 @@ impl SnapshotUtils {
 
                 // Snapshots don't include tracker journals, opening would replay the local one
                 // onto the tracker the snapshot replaces
-                if let Some(journal) = crate::blobstore::tracker_journal_path(&segment_path.join(file))
+                if let Some(journal) =
+                    crate::blobstore::tracker_journal_path(&segment_path.join(file))
                     && journal.exists()
                 {
                     delete_files.push(journal);

@@ -24,8 +24,8 @@ use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{self, AtomicU64};
 
-use ahash::AHashMap;
 use crate::common::fs::sync_parent_dir;
+use ahash::AHashMap;
 use fs_err::File;
 
 use super::{OptionalPointer, PointOffset, PointerUpdates};

@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::{AHashMap, AHashSet};
 use crate::common::types::{DeferredBehavior, TelemetryDetail};
+use ahash::{AHashMap, AHashSet};
 use uuid::Uuid;
 
 use super::ReadOnlySegment;
@@ -11,7 +11,9 @@ use crate::segment::common::operation_error::OperationResult;
 use crate::segment::data_types::facets::{FacetParams, FacetValue};
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::data_types::order_by::{OrderBy, OrderValue};
-use crate::segment::data_types::query_context::{FormulaContext, QueryContext, SegmentQueryContext};
+use crate::segment::data_types::query_context::{
+    FormulaContext, QueryContext, SegmentQueryContext,
+};
 use crate::segment::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::segment::data_types::vectors::{QueryVector, VectorInternal};
 use crate::segment::entry::entry_point::ReadSegmentEntry;

@@ -1,6 +1,6 @@
+use crate::segment::common::operation_error::OperationError;
 use fs_err as fs;
 use parking_lot::{RwLockUpgradableReadGuard, RwLockWriteGuard};
-use crate::segment::common::operation_error::OperationError;
 
 use crate::shard::locked_segment::LockedSegment;
 use crate::shard::segment_holder::locked::{LockedSegmentHolder, UpdatesGuard};

@@ -902,7 +902,9 @@ fn score_bytes_matches_stored_score(
 fn custom_reco_scorer_ranks_positive_first(
     #[values(TQBits::Bits4, TQBits::Bits8, TQBits::Bits16)] bits: TQBits,
 ) {
-    use crate::segment::vector_storage::query::{RecoBestScoreQuery, RecoQuery, RecoSumScoresQuery};
+    use crate::segment::vector_storage::query::{
+        RecoBestScoreQuery, RecoQuery, RecoSumScoresQuery,
+    };
     use crate::segment::vector_storage::query_scorer::QueryScorer;
     use crate::segment::vector_storage::query_scorer::turbo_custom_query_scorer::TurboCustomQueryScorer;
 
@@ -1383,8 +1385,9 @@ fn score_stored_batch_matches_single_points(
     // backend, so batch scoring of a sequential scan has to split its
     // contiguous runs there.
     const COUNT: usize = 8192;
-    const _: () =
-        assert!(COUNT * (DIM / 2 + size_of::<f32>()) > crate::segment::vector_storage::common::CHUNK_SIZE);
+    const _: () = assert!(
+        COUNT * (DIM / 2 + size_of::<f32>()) > crate::segment::vector_storage::common::CHUNK_SIZE
+    );
 
     let distance = Distance::Dot;
     let seed = SEEDS[0];

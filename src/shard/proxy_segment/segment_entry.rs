@@ -4,26 +4,32 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ahash::{AHashMap, AHashSet};
 use crate::common::flags::feature_flags;
 use crate::common::types::{DeferredBehavior, TelemetryDetail};
 use crate::segment::common::Flusher;
-use crate::segment::common::operation_error::{OperationError, OperationResult, SegmentFailedState};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, SegmentFailedState,
+};
 use crate::segment::data_types::build_index_result::BuildFieldIndexResult;
 use crate::segment::data_types::facets::{FacetParams, FacetValue};
 use crate::segment::data_types::named_vectors::NamedVectors;
 use crate::segment::data_types::order_by::OrderValue;
-use crate::segment::data_types::query_context::{FormulaContext, QueryContext, SegmentQueryContext};
+use crate::segment::data_types::query_context::{
+    FormulaContext, QueryContext, SegmentQueryContext,
+};
 use crate::segment::data_types::segment_record::{SegmentRecord, SegmentRecordRaw};
 use crate::segment::data_types::vector_name_config::VectorNameConfig;
 use crate::segment::data_types::vectors::{QueryVector, VectorInternal};
 use crate::segment::entry::StorageSegmentEntry;
-use crate::segment::entry::entry_point::{NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry};
+use crate::segment::entry::entry_point::{
+    NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry,
+};
 use crate::segment::index::field_index::full_text_index::Bm25Params;
 use crate::segment::index::field_index::{CardinalityEstimation, FieldIndex};
 use crate::segment::json_path::JsonPath;
 use crate::segment::telemetry::SegmentTelemetry;
 use crate::segment::types::*;
+use ahash::{AHashMap, AHashSet};
 use uuid::Uuid;
 
 use super::{ProxyDeletedPoint, ProxyIndexChange, ProxySegment};

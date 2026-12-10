@@ -3,7 +3,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::common::ambient;
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::data_types::query_context::QueryContext;
 use crate::segment::types::VectorName;
 

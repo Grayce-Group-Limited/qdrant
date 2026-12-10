@@ -14,13 +14,15 @@ use std::cmp::min;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use bm25::{Bm25Accept, Bm25Query};
 use crate::common::types::{PointOffsetType, ScoredPointOffset};
 use crate::common::universal_io::UserData;
+use bm25::{Bm25Accept, Bm25Query};
 use itertools::Itertools;
 
 use crate::segment::common::operation_error::OperationResult;
-use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition, PrimaryCondition};
+use crate::segment::index::field_index::{
+    CardinalityEstimation, PayloadBlockCondition, PrimaryCondition,
+};
 use crate::segment::index::query_estimator::expected_should_estimation;
 use crate::segment::types::{FieldCondition, Match, PayloadKeyType};
 

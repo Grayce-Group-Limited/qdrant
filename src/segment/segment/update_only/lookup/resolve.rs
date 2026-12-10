@@ -3,10 +3,10 @@
 //! Everything here is batched: each component is handed the whole set of ids
 //! at once, one pass per component rather than one round-trip per point.
 
-use ahash::AHashMap;
 use crate::common::generic_consts::Random;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalReadFsAsync;
+use ahash::AHashMap;
 
 use super::LookupSegment;
 use crate::segment::common::operation_error::OperationResult;

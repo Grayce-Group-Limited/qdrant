@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::ambient;
 use crate::common::defaults::log_load_timing;
 use crate::common::reason::reason;
+use atomic_refcell::AtomicRefCell;
 use fs_err as fs;
 
 use super::field_index::FieldIndex;

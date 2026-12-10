@@ -5,10 +5,12 @@ use std::sync::atomic::AtomicBool;
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::common::universal_io::{IsNotFound as _, UniversalReadFsAsync};
-use parking_lot::RwLock;
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::index::UniversalReadExt;
 use crate::segment::segment::read_only::ReadOnlySegment;
+use parking_lot::RwLock;
 use uuid::Uuid;
 
 use crate::edge::EdgeConfig;

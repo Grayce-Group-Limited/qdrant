@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{CachedReadFs, Populate, PreloadFuture, UniversalRead, UniversalReadFs};
+use crate::common::universal_io::{
+    CachedReadFs, Populate, PreloadFuture, UniversalRead, UniversalReadFs,
+};
 use roaring::RoaringBitmap;
 
 use super::mode::FlagsMode;
@@ -97,8 +99,14 @@ impl<S: UniversalRead> LiveReload for ReadOnlyFlags<S> {
     fn live_reload<Fs: UniversalReadFs<File = Self::File>>(
         &mut self,
         fs: &Fs,
-        _deleted_points: &crate::common::sorted_slice::SortedSlice<'_, crate::common::types::PointOffsetType>,
-        _new_points: &crate::common::sorted_slice::SortedSlice<'_, crate::common::types::PointOffsetType>,
+        _deleted_points: &crate::common::sorted_slice::SortedSlice<
+            '_,
+            crate::common::types::PointOffsetType,
+        >,
+        _new_points: &crate::common::sorted_slice::SortedSlice<
+            '_,
+            crate::common::types::PointOffsetType,
+        >,
     ) -> OperationResult<()> {
         match self {
             ReadOnlyFlags::Dynamic(dynamic) => dynamic.live_reload(fs),

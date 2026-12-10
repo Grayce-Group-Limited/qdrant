@@ -9,7 +9,9 @@ use crate::quantization::turboquant::simd::{
     score_2bit_internal, score_2bit_internal_weighted, score_4bit_internal,
     score_4bit_internal_weighted, score_8bit_internal, score_16bit_internal,
 };
-use crate::quantization::turboquant::{EncodedQueryTQ, EncodedQueryTQData, TQBits, TQMode, TQRotation};
+use crate::quantization::turboquant::{
+    EncodedQueryTQ, EncodedQueryTQData, TQBits, TQMode, TQRotation,
+};
 
 /// Quantize vectors using TurboQuant.
 pub struct TurboQuantizer {

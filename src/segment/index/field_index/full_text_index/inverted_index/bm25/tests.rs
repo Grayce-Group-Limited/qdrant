@@ -3,7 +3,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::common::ambient;
 use crate::common::bitvec::BitVec;
-use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
+use crate::common::condition_checker::{
+    CheckItem, ConditionChecker, Rest, Select, default_check_batched,
+};
 use crate::common::types::{PointOffsetType, ScoreType, ScoredPointOffset};
 use crate::common::universal_io::{MmapFile, MmapFs, Populate};
 use rand::rngs::StdRng;

@@ -20,7 +20,9 @@ use fs_err as fs;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::quantization::encoded_storage::{EncodedStorage, EncodedStorageBuilder, validate_storage_vector_size};
+use crate::quantization::encoded_storage::{
+    EncodedStorage, EncodedStorageBuilder, validate_storage_vector_size,
+};
 use crate::quantization::encoded_vectors::{
     EncodedVectors, VectorParameters, calibration_vectors, validate_vector_parameters,
 };

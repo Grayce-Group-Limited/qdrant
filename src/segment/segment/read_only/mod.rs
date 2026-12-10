@@ -3,8 +3,8 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use atomic_refcell::{AtomicRef, AtomicRefCell};
 use crate::common::universal_io::CachedFs;
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use uuid::Uuid;
 
 use crate::segment::id_tracker::mutable_id_tracker::read_only::LiveReloadResult;

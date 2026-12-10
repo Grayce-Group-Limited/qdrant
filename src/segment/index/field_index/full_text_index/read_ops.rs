@@ -13,7 +13,9 @@ use super::inverted_index::{ParsedQuery, TokenId};
 use super::tokenizers::Tokenizer;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::index::condition_checker::ConditionCheckerEnum;
-use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{Bm25Accept, Bm25Query};
+use crate::segment::index::field_index::full_text_index::inverted_index::bm25::{
+    Bm25Accept, Bm25Query,
+};
 use crate::segment::index::field_index::{
     CardinalityEstimation, PayloadBlockCondition, PayloadFieldIndexRead,
 };

@@ -1,19 +1,21 @@
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
 use crate::common::bitvec::{BitSliceExt as _, BitVec};
 use crate::common::iterator_ext::IteratorExt;
 use crate::common::types::{PointOffsetType, ScoredPointOffset};
 use crate::common::universal_io::UserData;
 use crate::posting_list::CHUNK_LEN;
+use ahash::AHashMap;
 
 use super::inverted_index::bm25::{Bm25Accept, Bm25Params, Bm25Query, Bm25Term};
 use super::inverted_index::{Document, ParsedQuery, TokenId, TokenSet};
 use super::tokenizers::{Tokenizer, TokenizerTextKind};
 use crate::segment::common::operation_error::{OperationResult, check_process_stopped};
 use crate::segment::data_types::query_context::{TextFieldStats, TextQueryContext};
-use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition, ValueIndexer};
+use crate::segment::index::field_index::{
+    CardinalityEstimation, PayloadBlockCondition, ValueIndexer,
+};
 use crate::segment::index::payload_config::StorageType;
 use crate::segment::telemetry::PayloadIndexTelemetry;
 use crate::segment::types::{FieldCondition, PayloadKeyType};

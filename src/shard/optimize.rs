@@ -9,7 +9,6 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashSet;
 use crate::common::ambient;
 use crate::common::budget::{ResourceBudget, ResourcePermit};
 use crate::common::bytes::bytes_to_human;
@@ -19,11 +18,9 @@ use crate::common::progress_tracker::ProgressTracker;
 use crate::common::reason::reason;
 use crate::common::storage_version::StorageVersion;
 use crate::common::types::PointOffsetType;
-use fs_err as fs;
-use itertools::Itertools;
-use parking_lot::lock_api::RwLockWriteGuard;
-use parking_lot::{Mutex, RwLockReadGuard, RwLockUpgradableReadGuard};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::common::operation_time_statistics::{
     OperationDurationsAggregator, ScopeDurationMeasurer,
 };
@@ -31,6 +28,11 @@ use crate::segment::entry::{ReadSegmentEntry as _, StorageSegmentEntry as _};
 use crate::segment::segment::{Segment, SegmentVersion};
 use crate::segment::segment_constructor::segment_builder::SegmentBuilder;
 use crate::segment::types::{PointIdType, VectorNameBuf};
+use ahash::AHashSet;
+use fs_err as fs;
+use itertools::Itertools;
+use parking_lot::lock_api::RwLockWriteGuard;
+use parking_lot::{Mutex, RwLockReadGuard, RwLockUpgradableReadGuard};
 use uuid::Uuid;
 
 use crate::shard::locked_segment::LockedSegment;
@@ -964,7 +966,9 @@ mod tests {
     #[test]
     fn finish_optimization_propagates_index_vector_name_and_delete() {
         use crate::segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-        use crate::segment::types::{Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
+        use crate::segment::types::{
+            Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType,
+        };
 
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 
@@ -1048,7 +1052,9 @@ mod tests {
     #[test]
     fn finish_optimization_propagates_only_changes_since_first_pass() {
         use crate::segment::data_types::vector_name_config::{DenseVectorConfig, VectorNameConfig};
-        use crate::segment::types::{Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType};
+        use crate::segment::types::{
+            Distance, PayloadFieldSchema, PayloadKeyType, PayloadSchemaType,
+        };
 
         let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
 

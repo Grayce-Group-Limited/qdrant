@@ -16,7 +16,9 @@ mod mutable_cursors;
 mod tests;
 mod top_k;
 
-use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
+use crate::common::condition_checker::{
+    CheckItem, ConditionChecker, Rest, Select, default_check_batched,
+};
 use crate::common::types::{PointOffsetType, ScoreType};
 pub use frequency_cursors::FrequencyCursors;
 pub use mutable_cursors::MutableCursors;

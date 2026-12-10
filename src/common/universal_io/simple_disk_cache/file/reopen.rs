@@ -19,7 +19,9 @@ use crate::common::universal_io::simple_disk_cache::pipeline::REMOTE_READ_ALIGNM
 use crate::common::universal_io::simple_disk_cache::{
     BLOCK_SIZE, DiskCacheRemote, block_aligned_fetch, to_block_range,
 };
-use crate::common::universal_io::{ChunkSink, Populate, UioResult, UniversalIoError, UniversalRead};
+use crate::common::universal_io::{
+    ChunkSink, Populate, UioResult, UniversalIoError, UniversalRead,
+};
 
 impl<R> DiskCache<R>
 where

@@ -25,7 +25,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use crate::common::bitvec::BitVec;
-use crate::common::condition_checker::{CheckItem, ConditionChecker, Rest, Select, default_check_batched};
+use crate::common::condition_checker::{
+    CheckItem, ConditionChecker, Rest, Select, default_check_batched,
+};
 use crate::common::types::{PointOffsetType, ScoredPointOffset};
 use serde_json::Value;
 

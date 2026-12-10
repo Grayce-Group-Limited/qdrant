@@ -10,7 +10,9 @@ use uuid::Uuid;
 use super::MappingOperation::{Delete, Insert};
 use super::{PendingInsert, UpdateOnlyAppendableIdTracker};
 use crate::segment::id_tracker::mutable_id_tracker::MutableIdTracker;
-use crate::segment::id_tracker::mutable_id_tracker::mappings_storage::{load_mappings, mappings_path};
+use crate::segment::id_tracker::mutable_id_tracker::mappings_storage::{
+    load_mappings, mappings_path,
+};
 use crate::segment::id_tracker::mutable_id_tracker::read_only::ReadOnlyAppendableIdTracker;
 use crate::segment::id_tracker::mutable_id_tracker::versions_storage::{
     load_versions, store_version_changes, versions_path,

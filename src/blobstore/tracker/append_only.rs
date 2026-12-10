@@ -11,7 +11,9 @@ use crate::common::universal_io::{
 use crate::blobstore::Result;
 use crate::blobstore::blobstore::Flusher;
 use crate::blobstore::error::BlobstoreError;
-use crate::blobstore::tracker::{OptionalPointer, PointOffset, PointerItem, TrackerRead, ValuePointer};
+use crate::blobstore::tracker::{
+    OptionalPointer, PointOffset, PointerItem, TrackerRead, ValuePointer,
+};
 
 /// File name of the append-only tracker file
 ///

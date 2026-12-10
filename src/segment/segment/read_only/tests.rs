@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ahash::{AHashMap, AHashSet};
 use crate::common::ambient;
 use crate::common::flags::FeatureFlags;
 use crate::common::sorted_slice::SortedSlice;
 use crate::common::types::DeferredBehavior;
 use crate::common::universal_io::{CachedReadFs, MmapFile, MmapFs};
+use ahash::{AHashMap, AHashSet};
 use ordered_float::OrderedFloat;
 use rstest::rstest;
 use tempfile::Builder;
@@ -424,8 +424,8 @@ fn read_only_segment_load_profile_defers_points() {
 #[test]
 #[ignore = "requires a running S3-compatible server (set S3_INTEGRATION_TEST=1)"]
 fn read_only_segment_over_s3() {
-    use bytes::Bytes;
     use crate::common::universal_io::UniversalReadFs;
+    use bytes::Bytes;
     use io_bridge_object_store::backends::aws::{AwsConfig, AwsCredentials};
     use io_bridge_object_store::{BlobBackend, BlobFile, BlobFs, ObjectStoreSource};
     use object_store::ObjectStoreExt;
@@ -506,7 +506,9 @@ fn read_only_segment_sparse_mutable_ram_matches_mutable() {
     use crate::sparse::common::sparse_vector::SparseVector;
 
     use crate::segment::data_types::vectors::VectorRef;
-    use crate::segment::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
+    use crate::segment::index::sparse_index::sparse_index_config::{
+        SparseIndexConfig, SparseIndexType,
+    };
     use crate::segment::types::{SparseVectorDataConfig, SparseVectorStorageType};
 
     const SPARSE_VECTOR_NAME: &str = "sparse";
@@ -1703,7 +1705,9 @@ fn test_retried_live_reload_matches_fresh_open(#[case] applied: Option<&'static 
     use crate::segment::data_types::modifier::Modifier;
     use crate::segment::data_types::vectors::VectorRef;
     use crate::segment::index::VectorIndexRead as _;
-    use crate::segment::index::sparse_index::sparse_index_config::{SparseIndexConfig, SparseIndexType};
+    use crate::segment::index::sparse_index::sparse_index_config::{
+        SparseIndexConfig, SparseIndexType,
+    };
     use crate::segment::types::{
         GeoPoint, GeoRadius, IsEmptyCondition, IsNullCondition, PayloadField,
         SparseVectorDataConfig, SparseVectorStorageType,

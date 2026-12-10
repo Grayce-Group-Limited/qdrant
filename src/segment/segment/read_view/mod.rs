@@ -12,8 +12,8 @@ mod vectors;
 
 use std::collections::HashMap;
 
-use ahash::{AHashMap, AHashSet};
 use crate::common::types::DeferredBehavior;
+use ahash::{AHashMap, AHashSet};
 use uuid::Uuid;
 
 use crate::segment::common::operation_error::OperationResult;

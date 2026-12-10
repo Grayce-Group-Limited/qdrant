@@ -28,7 +28,9 @@ use crate::edge::read_only::{
     SegmentEnumerator,
 };
 use crate::edge::read_view::EdgeShardRead;
-use crate::edge::{CountRequest, EdgeConfig, EdgeShard, RetrieveRequestBuilder, ScrollRequestBuilder};
+use crate::edge::{
+    CountRequest, EdgeConfig, EdgeShard, RetrieveRequestBuilder, ScrollRequestBuilder,
+};
 
 pub(crate) const VECTOR_NAME: &str = "edge-ro-test-vector";
 
@@ -742,7 +744,8 @@ fn failed_reload_reopens_segment() {
             .collect()
     };
     for segment in segments {
-        let injected = crate::segment::common::operation_error::OperationError::service_error("injected");
+        let injected =
+            crate::segment::common::operation_error::OperationError::service_error("injected");
         crate::edge::read_only::load::reopen_after_failed_reload(
             &mut segment.write(),
             injected,

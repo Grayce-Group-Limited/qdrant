@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::low_memory::low_memory_mode;
 use crate::common::storage_version::{StorageVersion, VERSION_FILE};
 use crate::common::types::PointOffsetType;
@@ -11,10 +10,13 @@ use crate::common::universal_io::{
     CachedFs, CachedReadFs, FileInfo, Populate, UniversalReadFs, UniversalReadFsAsync,
     read_json_via,
 };
+use atomic_refcell::AtomicRefCell;
 use uuid::Uuid;
 
 use super::{ReadOnlySegment, ReadOnlyVectorData};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::data_types::load_profile::LoadProfile;
 use crate::segment::id_tracker::disk_id_tracker::on_disk_format::i2e_path;
 use crate::segment::id_tracker::read_only_tracker_enum::ReadOnlyIdTrackerEnum;

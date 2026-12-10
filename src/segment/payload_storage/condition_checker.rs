@@ -7,7 +7,9 @@ use ordered_float::OrderedFloat;
 use serde_json::Value;
 
 use crate::segment::data_types::index::TextIndexParams;
-use crate::segment::index::field_index::full_text_index::tokenizers::{Tokenizer, TokenizerTextKind};
+use crate::segment::index::field_index::full_text_index::tokenizers::{
+    Tokenizer, TokenizerTextKind,
+};
 use crate::segment::types::{
     AnyVariants, CheckGeoPoint, DateTimePayloadType, FieldCondition, FloatPayloadType,
     GeoBoundingBox, GeoPoint, GeoPolygon, GeoRadius, Match, MatchAny, MatchExcept, MatchPhrase,

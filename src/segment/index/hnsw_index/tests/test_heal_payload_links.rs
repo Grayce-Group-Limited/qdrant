@@ -3,12 +3,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::ambient;
 use crate::common::budget::ResourcePermit;
 use crate::common::flags::FeatureFlags;
 use crate::common::progress_tracker::ProgressTracker;
 use crate::common::types::PointOffsetType;
+use atomic_refcell::AtomicRefCell;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom as _;
 use rand::{Rng, RngExt as _, SeedableRng as _};

@@ -27,7 +27,9 @@ use crate::segment::data_types::primitive::PrimitiveVectorElement;
 use crate::segment::data_types::vectors::{
     TypedMultiDenseVectorRef, VectorElementType, VectorElementTypeByte, VectorElementTypeHalf,
 };
-use crate::segment::types::{Distance, QuantizationConfig, VectorDataConfig, VectorStorageDatatype};
+use crate::segment::types::{
+    Distance, QuantizationConfig, VectorDataConfig, VectorStorageDatatype,
+};
 use crate::segment::vector_storage::VectorOffsetType;
 use crate::segment::vector_storage::chunked_vectors::update_only::UpdateOnlyChunkedVectors;
 use crate::segment::vector_storage::quantized::quantized_multivector_storage::MultivectorOffset;

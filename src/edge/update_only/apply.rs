@@ -4,19 +4,19 @@
 
 use std::collections::HashMap;
 
-use ahash::AHashMap;
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::{UniversalAppendFs, UniversalReadFsAsync};
-use rayon::ThreadPool;
-use rayon::prelude::*;
 use crate::segment::common::deferred_points::segment_deferred_internal_id;
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::data_types::fully_qualified_point::{FullyQualifiedPoint, StoredPoint};
 use crate::segment::segment::update_only::UpdateOnlySegmentEnum;
 use crate::segment::types::{PointIdType, SeqNumberType};
 use crate::shard::operations::CollectionUpdateOperations;
+use ahash::AHashMap;
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use uuid::Uuid;
 
 use crate::edge::update_only::UpdateOnlyEdgeShard;

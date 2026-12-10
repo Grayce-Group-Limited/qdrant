@@ -4,14 +4,16 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use ahash::AHashMap;
 use crate::common::bitvec::{BitSlice, DeletedBitVec};
 use crate::common::mmap::{Advice, AdviceSetting};
 use crate::common::persisted_hashmap::UniversalHashMap;
 use crate::common::types::{PointOffsetType, ScoredPointOffset};
-use crate::common::universal_io::{Populate, TypedStorage, UniversalRead, UniversalReadFs, UserData};
-use itertools::Either;
+use crate::common::universal_io::{
+    Populate, TypedStorage, UniversalRead, UniversalReadFs, UserData,
+};
 use crate::posting_list::{PostingBuilder, PostingList, PostingListView, PostingValue};
+use ahash::AHashMap;
+use itertools::Either;
 
 use super::bm25::{Bm25Accept, Bm25Query, FrequencyCursors, score_top_k};
 use super::doc_len::{decode_doc_len, encode_doc_len};

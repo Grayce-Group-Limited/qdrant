@@ -16,7 +16,9 @@ use crate::segment::index::field_index::full_text_index::full_text_index_read::{
 };
 use crate::segment::index::field_index::full_text_index::{Bm25Accept, Bm25Params};
 use crate::segment::index::field_index::geo_index::GeoIndexRead;
-use crate::segment::index::field_index::nested_index::{ElementConditionChecker, FacetView, NumericView};
+use crate::segment::index::field_index::nested_index::{
+    ElementConditionChecker, FacetView, NumericView,
+};
 use crate::segment::index::field_index::null_index::NullIndexRead;
 use crate::segment::index::field_index::numeric_index::{NumericFieldIndex, NumericFieldIndexRead};
 use crate::segment::index::field_index::{CardinalityEstimation, PayloadBlockCondition};

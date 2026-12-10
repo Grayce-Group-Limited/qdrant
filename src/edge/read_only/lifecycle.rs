@@ -5,10 +5,10 @@ use std::sync::atomic::AtomicBool;
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::common::universal_io::{MmapFile, MmapFs, UniversalReadFsAsync};
-use parking_lot::RwLock;
 use crate::segment::common::operation_error::{OperationResult, check_process_stopped};
 use crate::segment::data_types::load_profile::LoadProfile;
 use crate::segment::index::UniversalReadExt;
+use parking_lot::RwLock;
 
 use crate::edge::EdgeConfig;
 use crate::edge::read_only::enumerate::{ManifestSegmentEnumerator, SegmentEnumerator};

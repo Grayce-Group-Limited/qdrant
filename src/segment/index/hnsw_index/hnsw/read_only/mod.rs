@@ -7,8 +7,8 @@ mod read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use atomic_refcell::AtomicRefCell;
 use crate::common::universal_io::{CachedReadFs, Populate, UniversalRead, UniversalReadFs};
+use atomic_refcell::AtomicRefCell;
 use once_cell::sync::OnceCell;
 
 use super::read_view::HNSWIndexReadView;
@@ -246,9 +246,9 @@ impl<S: UniversalReadExt> ReadOnlyHNSWIndex<S> {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::universal_io::{MmapFs, UniversalKind as Kind};
     use GraphLinksFormat::{Compressed, CompressedWithVectors, Plain};
     use GraphLinksResidency::{Cached, Cold, Pinned};
-    use crate::common::universal_io::{MmapFs, UniversalKind as Kind};
     use rand::SeedableRng;
     use rand::rngs::StdRng;
     use tempfile::Builder;

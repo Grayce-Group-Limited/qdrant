@@ -7,7 +7,9 @@ use crate::common::ambient::hw::HwMetric;
 use crate::common::bitvec::BitSlice;
 use crate::common::reason::reason;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{CachedReadFs, OkNotFound, Populate, UniversalRead, UniversalReadFs};
+use crate::common::universal_io::{
+    CachedReadFs, OkNotFound, Populate, UniversalRead, UniversalReadFs,
+};
 
 use super::super::MapIndexKey;
 use super::super::in_memory::InMemoryMapIndex;

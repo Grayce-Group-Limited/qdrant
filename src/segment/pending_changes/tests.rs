@@ -149,12 +149,14 @@ fn test_register_flush_load_roundtrip() {
     // An existing vector name with a different schema must supersede the wrapped data
     pending_changes.register_vector_name_create(
         "".into(),
-        VectorNameConfig::dense(crate::segment::data_types::vector_name_config::DenseVectorConfig {
-            size: 8,
-            distance: Distance::Cosine,
-            multivector_config: None,
-            datatype: None,
-        }),
+        VectorNameConfig::dense(
+            crate::segment::data_types::vector_name_config::DenseVectorConfig {
+                size: 8,
+                distance: Distance::Cosine,
+                multivector_config: None,
+                datatype: None,
+            },
+        ),
         13,
         &segment_config,
     );
@@ -721,10 +723,12 @@ fn test_recover_vector_name_changes() {
     // Create a brand new sparse vector name
     pending_changes.register_vector_name_create(
         "sparse_new".into(),
-        VectorNameConfig::sparse(crate::segment::data_types::vector_name_config::SparseVectorConfig {
-            modifier: None,
-            datatype: None,
-        }),
+        VectorNameConfig::sparse(
+            crate::segment::data_types::vector_name_config::SparseVectorConfig {
+                modifier: None,
+                datatype: None,
+            },
+        ),
         segment_version + 1,
         &segment_config,
     );

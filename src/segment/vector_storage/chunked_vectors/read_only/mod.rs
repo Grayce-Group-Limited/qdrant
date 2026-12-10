@@ -323,7 +323,8 @@ mod tests {
 
     type CachedDiskCacheFs =
         crate::common::universal_io::CachedFs<crate::common::universal_io::DiskCacheFs<MmapFile>>;
-    type DiskCacheReader = ReadOnlyChunkedVectors<f32, crate::common::universal_io::DiskCache<MmapFile>>;
+    type DiskCacheReader =
+        ReadOnlyChunkedVectors<f32, crate::common::universal_io::DiskCache<MmapFile>>;
 
     /// A writer on a "remote" directory and a reader mirroring it through a
     /// disk cache behind `CachedFs`. The reader opens at 100 vectors, the

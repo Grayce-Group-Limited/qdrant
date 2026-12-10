@@ -90,7 +90,9 @@ mod tests_mod {
     use tempfile::TempDir;
 
     use crate::segment::common::flags::FlagsMode;
-    use crate::segment::common::flags::compact_stored_flags::{COMPACT_FLAGS_FILE, CompactStoredFlags};
+    use crate::segment::common::flags::compact_stored_flags::{
+        COMPACT_FLAGS_FILE, CompactStoredFlags,
+    };
     use crate::segment::common::flags::dynamic_stored_flags::DynamicStoredFlags;
     use crate::segment::common::flags::update_only_stored_flags::UpdateOnlyStoredFlags;
 

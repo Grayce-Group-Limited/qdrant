@@ -11,16 +11,16 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use crate::common::ambient;
 use crate::common::reason::Reason;
 use crate::common::types::PointOffsetType;
 use crate::common::universal_io::UniversalAppendFs;
-use rayon::ThreadPool;
-use rayon::prelude::*;
 use crate::segment::common::operation_error::OperationResult;
 use crate::segment::segment::update_only::{TrackerLookup, UpdateOnlySegmentEnum};
 use crate::segment::types::{PointIdType, SeqNumberType};
+use ahash::AHashMap;
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use uuid::Uuid;
 
 use crate::edge::read_only::{ListedSegment, SegmentEnumerator};

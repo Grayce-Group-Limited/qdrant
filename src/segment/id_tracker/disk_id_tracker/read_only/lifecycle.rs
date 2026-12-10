@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use crate::common::mmap::AdviceSetting;
 use crate::common::stored_bitslice::StoredBitSlice;
 use crate::common::types::PointOffsetType;
-use crate::common::universal_io::{CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs};
+use crate::common::universal_io::{
+    CachedReadFs, OpenOptions, Populate, UniversalRead, UniversalReadFs,
+};
 
 use super::ReadOnlyDiskIdTracker;
 use super::versions::ReadOnlyVersions;

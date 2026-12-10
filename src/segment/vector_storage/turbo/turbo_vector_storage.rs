@@ -29,7 +29,9 @@ use crate::segment::common::Flusher;
 use crate::segment::common::flags::FlagsMode;
 use crate::segment::common::flags::bitvec_flags::BitvecFlags;
 use crate::segment::common::io_uring::{IoUringFallback, use_io_uring};
-use crate::segment::common::operation_error::{OperationError, OperationResult, check_process_stopped};
+use crate::segment::common::operation_error::{
+    OperationError, OperationResult, check_process_stopped,
+};
 use crate::segment::data_types::named_vectors::CowVector;
 use crate::segment::data_types::vectors::{DenseVector, VectorRef};
 use crate::segment::index::hnsw_index::HnswGraph;

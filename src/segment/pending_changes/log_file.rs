@@ -29,8 +29,8 @@ use std::io::{BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
-use byteorder::{LittleEndian, ReadBytesExt as _, WriteBytesExt as _};
 use crate::common::fs::{OneshotFile, sync_parent_dir};
+use byteorder::{LittleEndian, ReadBytesExt as _, WriteBytesExt as _};
 use fs_err::File;
 use parking_lot::Mutex;
 use uuid::Uuid;

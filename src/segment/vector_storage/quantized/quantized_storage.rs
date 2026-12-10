@@ -18,9 +18,9 @@ use crate::common::universal_io::{
     CachedReadFs, MmapFile, MmapFs, OpenOptions, Populate, ReadOnly, ReadRange, UioResult,
     UniversalKind, UniversalRead, UniversalReadFs,
 };
+use crate::quantization::encoded_storage::{ConsecutiveRun, consecutive_runs};
 use fs_err as fs;
 use memmap2::MmapMut;
-use crate::quantization::encoded_storage::{ConsecutiveRun, consecutive_runs};
 
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::vector_storage::common::VECTOR_READ_BATCH_SIZE;

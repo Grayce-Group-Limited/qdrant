@@ -38,10 +38,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::common::universal_io::UniversalAppendFs;
-use parking_lot::RwLock;
-use rayon::ThreadPool;
 use crate::segment::segment::update_only::UpdateOnlySegmentEnum;
 use crate::segment::types::SegmentConfig;
+use parking_lot::RwLock;
+use rayon::ThreadPool;
 use uuid::Uuid;
 
 pub use self::apply::{PointApplyKind, PointApplyRecord, UpdateBatchOutcome};

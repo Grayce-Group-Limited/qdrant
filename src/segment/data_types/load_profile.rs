@@ -30,7 +30,9 @@ use crate::common::universal_io::Populate;
 
 use crate::segment::common::deferred_points::segment_deferred_internal_id;
 use crate::segment::json_path::JsonPath;
-use crate::segment::types::{Condition, Filter, PayloadKeyType, SegmentConfig, VectorName, VectorNameBuf};
+use crate::segment::types::{
+    Condition, Filter, PayloadKeyType, SegmentConfig, VectorName, VectorNameBuf,
+};
 
 /// Which components of a read-only segment a specific request needs warmed.
 ///

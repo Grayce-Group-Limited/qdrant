@@ -22,7 +22,9 @@ pub struct ReadOnlyPayloadStorage<S: UniversalRead> {
 #[cfg(test)]
 mod tests {
     use crate::common::ambient;
-    use crate::common::universal_io::{MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFs};
+    use crate::common::universal_io::{
+        MmapFile, Populate, ReadOnly, UniversalRead, UniversalReadFs,
+    };
     use rstest::rstest;
     use tempfile::TempDir;
 
