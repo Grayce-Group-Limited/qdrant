@@ -1,5 +1,5 @@
-// Modified from published qdrant-edge 0.9.0: encode takes optional explicit int8 bounds. See
-// provenance/README.md.
+// Modified from published qdrant-edge 0.9.0: encode takes optional explicit int8 bounds, and
+// tests show that the AVX2, SSE and VNNI dot products agree. See provenance/README.md.
 
 use std::alloc::Layout;
 use std::borrow::Cow;
@@ -1074,6 +1074,81 @@ mod vnni_tests {
             let want = impl_score_dot(max.as_ptr(), max.as_ptr(), dim) as f32;
             let got = unsafe { kernel(max.as_ptr(), max.as_ptr(), dim) };
             assert_eq!(got, want, "dim={dim}, all 127");
+        }
+    }
+
+    /// The largest padded dimension at which every int8 dot product, at most
+    /// `dim * 127 * 127`, stays below 2^24. The AVX2 and SSE kernels add their lanes as
+    /// `f32`, so up to here each partial sum is exact and they return the exact integer,
+    /// as the VNNI kernels do. Above it, codes near the top of the range can make the
+    /// two round differently.
+    const EXACT_DIM: usize = 1040;
+
+    type CKernel = unsafe extern "C" fn(*const u8, *const u8, u32) -> f32;
+
+    fn check_c(kernel: CKernel) {
+        let mut rng = StdRng::seed_from_u64(42);
+        for dim in dims().chain([EXACT_DIM]) {
+            let q: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let v: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let want = impl_score_dot(q.as_ptr(), v.as_ptr(), dim) as f32;
+            let got = unsafe { kernel(q.as_ptr(), v.as_ptr(), dim as u32) };
+            assert_eq!(got.to_bits(), want.to_bits(), "dim={dim}");
+            if dim <= EXACT_DIM {
+                let max = vec![127u8; dim];
+                let want = impl_score_dot(max.as_ptr(), max.as_ptr(), dim) as f32;
+                let got = unsafe { kernel(max.as_ptr(), max.as_ptr(), dim as u32) };
+                assert_eq!(got.to_bits(), want.to_bits(), "dim={dim}, all 127");
+            }
+        }
+    }
+
+    #[test]
+    fn test_avx2_dot_matches_scalar() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            println!("avx2 test skipped");
+            return;
+        }
+        check_c(impl_score_dot_avx);
+    }
+
+    #[test]
+    fn test_sse_dot_matches_scalar() {
+        if !is_x86_feature_detected!("sse4.1") {
+            println!("sse4.1 test skipped");
+            return;
+        }
+        check_c(impl_score_dot_sse);
+    }
+
+    /// One pair of codes scores the same under each VNNI kernel and the AVX2 kernel, so a
+    /// shard gives the same int8 scores on hosts with and without VNNI.
+    #[test]
+    fn test_vnni_and_avx2_dot_agree() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+            println!("avx2 test skipped");
+            return;
+        }
+        let mut kernels: Vec<unsafe fn(*const u8, *const u8, usize) -> f32> = Vec::new();
+        if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512bw") {
+            kernels.push(impl_score_dot_avx512_vnni);
+        }
+        if is_x86_feature_detected!("avxvnni") {
+            kernels.push(impl_score_dot_avx_vnni);
+        }
+        if kernels.is_empty() {
+            println!("vnni test skipped");
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(7);
+        for dim in dims().chain([EXACT_DIM]) {
+            let q: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let v: Vec<u8> = (0..dim).map(|_| rng.random_range(0..=127)).collect();
+            let avx2 = unsafe { impl_score_dot_avx(q.as_ptr(), v.as_ptr(), dim as u32) };
+            for kernel in &kernels {
+                let vnni = unsafe { kernel(q.as_ptr(), v.as_ptr(), dim) };
+                assert_eq!(vnni.to_bits(), avx2.to_bits(), "dim={dim}");
+            }
         }
     }
 

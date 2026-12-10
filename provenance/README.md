@@ -171,4 +171,35 @@ the consuming project passes the bounds in the config it creates or loads a writ
 as it leaves `quantile` out (floats); equal configs still hash equally. Changed files: `src/segment/types.rs`,
 `src/quantization/encoded_vectors_u8.rs`, `src/segment/vector_storage/quantized/quantized_vectors/scalar/create.rs`,
 `src/edge/reexports.rs`, and every struct literal of the config (`bounds: None`): `src/segment/compat.rs`,
-`src/segment/vector_storage/dense/dense_vector_storage.rs` and test-only files.
+`src/segment/vector_storage/dense/dense_vector_storage.rs` and test-only files. A test checks the identity (section
+"Tests of the local patches").
+
+## Tests of the local patches
+
+The SDK's own `cfg(test)` baseline does not compile (missing test fixtures and undeclared features), so its unit tests
+cannot run here (consuming issue KG-1404). The local patches are tested in three ways; run each from a copy of this
+checkout outside the consuming project's workspace, with Rust 1.98.1.
+
+- `tests/grayce_patches.rs` (declared in `Cargo.toml` with a notice, run with
+  `cargo test --features serverless --test grayce_patches`) uses the public API and the consuming project's shard
+  configuration (int8 dense vectors, BM25 sparse vectors with IDF, no HNSW graph).
+  - `whole_corpus_points_give_the_same_lexical_results` (patch 7): for four lexical queries over 300 points, the
+    read-only follower (which keeps the whole-corpus points, cold and warm) returns the same ids and score bits as the
+    writer (which keeps none) and as itself under a non-empty corpus filter that admits every point (which bypasses
+    the kept points); again after the writer deletes a third of the points and the follower live-reloads. With the
+    `live_reload` forgetting removed, the second comparison fails.
+  - `explicit_bounds_give_one_vector_the_same_codes_and_score_in_every_segment` (patch 8): one vector in three shards
+    of different data (300 vectors in `[-1, 1]`, 300 in `[-0.3, 0.3]`, and 3 vectors, which take the small-segment
+    range) has the same int8 record (correction and codes, read from `quantized.data`) in all three, and the same int8
+    score bits for four queries. Without bounds the shards share no record and the scores differ.
+- `src/sparse/index/posting_list.rs` (patch 6): a scratch crate compiles `posting_list.rs` and
+  `posting_list_common.rs` on their own and runs the file's test module (section 6).
+- `src/quantization/encoded_vectors_u8.rs` (tests only; consuming issue KG-2508, risk 3): the module `vnni_tests` adds
+  `test_avx2_dot_matches_scalar` and `test_sse_dot_matches_scalar` (the C kernels return the exact integer dot
+  product, same bits, up to 1,040 dimensions, where every sum of codes up to 127 is below 2^24, and for random codes
+  at 1,536 and 2,048) and `test_vnni_and_avx2_dot_agree`. Upstream's own tests show that both VNNI kernels return the
+  exact integer dot product at every dimension, so the AVX2 and VNNI kernels score the same codes with the same bits
+  up to 1,040 dimensions. A scratch crate compiles the kernels and this test module verbatim (the lines from
+  `impl_score_dot_avx512_vnni` to the end of the file, plus `ALIGNMENT`) with this package's `build_quantization.rs`.
+  The VNNI tests skip themselves on a CPU without VNNI; the consuming project's qualification host has AVX2 and no
+  VNNI, and QEMU's TCG emulates neither AVX-VNNI nor AVX-512, so there the VNNI kernels were not run.
