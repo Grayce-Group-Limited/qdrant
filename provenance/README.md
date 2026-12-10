@@ -80,3 +80,13 @@ Each patch is one commit of this branch, in this order. Each changed file carrie
 are unchanged. The consuming project initializes the flags once, before it opens any shard, and sets
 `write_segment_manifest = true`: the 0.9.0 read-only open reads `segments_manifest.json`, which a shard writes only
 under that flag.
+
+### 2. Consuming terminal finish (carried from `2ef7086a`)
+
+`EdgeShard::finish(self) -> EdgeFinishReport` drains the retained WAL workers, flushes the current WAL segment and the
+segments, and destroys the shard, with independent outcomes (retired WAL flush, current WAL flush, segment creator,
+segments). Returned phase errors do not skip later phases; synchronous panics propagate without a report; `Drop`
+does not repeat its flush after `finish` starts. 0.9.0 puts the WAL behind `UpdateLog`, which may be `Disabled`
+(`wal_enabled: false`): such a shard has no worker, so its report holds `None`, `None` and an `Ok` current flush.
+Changed files: `src/edge/edge_shard/mod.rs`, `src/edge/edge_shard/update_log.rs`, `src/edge/mod.rs`,
+`src/shard/wal.rs`, `src/wal/mod.rs`, `src/wal/segment_creator.rs`.

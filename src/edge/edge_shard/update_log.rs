@@ -1,3 +1,6 @@
+// Modified from published qdrant-edge 0.9.0 to add consuming terminal finish.
+// See provenance/README.md.
+
 use crate::segment::common::operation_error::{OperationError, OperationResult};
 use crate::segment::types::SeqNumberType;
 use crate::shard::operations::OperationWithClockTag;
@@ -36,6 +39,21 @@ impl UpdateLog {
             Self::Disabled {
                 last_operation_id: _,
             } => Ok(()),
+        }
+    }
+
+    /// Drain the WAL's workers and flush its current segment, each outcome on its own. A shard
+    /// without a WAL has no worker and nothing to flush.
+    pub fn finish(&mut self) -> crate::wal::FinishReport {
+        match self {
+            Self::Wal(wal) => wal.finish(),
+            Self::Disabled {
+                last_operation_id: _,
+            } => crate::wal::FinishReport {
+                retired: None,
+                current: Ok(()),
+                creator: None,
+            },
         }
     }
 
